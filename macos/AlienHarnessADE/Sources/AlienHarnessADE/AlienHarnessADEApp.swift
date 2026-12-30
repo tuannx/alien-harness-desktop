@@ -113,11 +113,15 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
     let rect = NSRect(x: 0, y: 0, width: 1280, height: 820)
     let win = NSWindow(
       contentRect: rect,
-      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
     )
     win.title = "Alien Harness ADE"
+    win.titlebarAppearsTransparent = true
+    win.titleVisibility = .hidden
+    win.appearance = NSAppearance(named: .darkAqua)
+    win.backgroundColor = NSColor(calibratedRed: 0.086, green: 0.090, blue: 0.102, alpha: 1.0)
     win.minSize = NSSize(width: 960, height: 600)
     win.contentViewController = NSHostingController(
       rootView: ADEDesktopView(
@@ -592,6 +596,53 @@ enum AlienHarnessADEntry {
       }
       let vm = ADEViewModel()
       let sessionStore = SessionStore()
+      if verifyWin && demoChat {
+        let activeWs = URL(fileURLWithPath: workspace).lastPathComponent
+        let now = Date()
+        let demoSessions = [
+          ImportedSession(
+            id: "demo-1",
+            title: "Audit repo architecture & verify gates",
+            source: .alienHarness,
+            workspace: activeWs,
+            model: "deepseek-flash",
+            status: "active",
+            pinned: true,
+            lastActive: now.addingTimeInterval(-120),
+            messageCount: 6,
+            originPath: "",
+            preview: "Summarize repository architecture"
+          ),
+          ImportedSession(
+            id: "demo-2",
+            title: "Check cache hit ledger across turns",
+            source: .claudeCode,
+            workspace: activeWs,
+            model: "deepseek-flash",
+            status: "active",
+            pinned: false,
+            lastActive: now.addingTimeInterval(-3600 * 2),
+            messageCount: 14,
+            originPath: "",
+            preview: "Cache hit audit"
+          ),
+          ImportedSession(
+            id: "demo-3",
+            title: "Align minimal desktop shell layout",
+            source: .antigravity,
+            workspace: "alien-harness-desktop",
+            model: "deepseek-flash",
+            status: "idle",
+            pinned: false,
+            lastActive: now.addingTimeInterval(-3600 * 9),
+            messageCount: 9,
+            originPath: "",
+            preview: "Minimal two-column layout"
+          ),
+        ]
+        sessionStore.sessions = demoSessions
+        sessionStore.selectedSessionId = demoSessions[0].uniqueKey
+      }
       let cfgBox = RuntimeConfigBox(ADEProtocolRuntimeConfig(
         provider: catalog.config.provider,
         model: catalog.config.model,

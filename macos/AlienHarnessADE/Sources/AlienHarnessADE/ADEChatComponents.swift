@@ -293,9 +293,9 @@ private struct ADECodeBlockCard: View {
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 6)
-      .background(Color.primary.opacity(0.06))
+      .background(Color.white.opacity(0.05))
 
-      Divider().opacity(0.6)
+      Divider().opacity(0.28)
 
       ScrollView(.horizontal, showsIndicators: true) {
         Text(code)
@@ -306,11 +306,11 @@ private struct ADECodeBlockCard: View {
           .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
-    .background(Color(nsColor: .underPageBackgroundColor).opacity(0.85))
+    .background(Color.white.opacity(0.04))
     .clipShape(RoundedRectangle(cornerRadius: 10))
     .overlay(
       RoundedRectangle(cornerRadius: 10)
-        .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+        .stroke(Color.white.opacity(0.10), lineWidth: 1)
     )
   }
 }
@@ -338,21 +338,26 @@ private struct ADETableView: View {
 
   var body: some View {
     ScrollView(.horizontal, showsIndicators: false) {
-      VStack(alignment: .leading, spacing: 0) {
-        HStack(spacing: 0) {
+      Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+        GridRow {
           ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
             Text(h)
               .font(.caption.bold())
-              .padding(.horizontal, 10)
+              .padding(.horizontal, 12)
               .padding(.vertical, 7)
-              .frame(minWidth: 110, alignment: .leading)
+              .frame(maxWidth: .infinity, alignment: .leading)
           }
         }
-        .background(Color.primary.opacity(0.07))
+        .background(Color.white.opacity(0.05))
 
         ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-          Divider().opacity(0.5)
-          HStack(spacing: 0) {
+          GridRow {
+            Rectangle()
+              .fill(Color.white.opacity(0.08))
+              .frame(height: 1)
+              .gridCellColumns(max(1, headers.count))
+          }
+          GridRow {
             ForEach(Array(headers.indices), id: \.self) { cIdx in
               let cell = cIdx < row.count ? row[cIdx] : ""
               let opts = AttributedString.MarkdownParsingOptions(
@@ -368,18 +373,19 @@ private struct ADETableView: View {
               }
               .font(.caption)
               .textSelection(.enabled)
-              .padding(.horizontal, 10)
-              .padding(.vertical, 6)
-              .frame(minWidth: 110, alignment: .leading)
+              .padding(.horizontal, 12)
+              .padding(.vertical, 7)
+              .frame(maxWidth: .infinity, alignment: .leading)
             }
           }
-          .background(rIdx % 2 == 1 ? Color.primary.opacity(0.025) : Color.clear)
+          .background(rIdx % 2 == 1 ? Color.white.opacity(0.02) : Color.clear)
         }
       }
+      .background(Color.white.opacity(0.03))
       .clipShape(RoundedRectangle(cornerRadius: 8))
       .overlay(
         RoundedRectangle(cornerRadius: 8)
-          .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+          .stroke(Color.white.opacity(0.10), lineWidth: 1)
       )
     }
   }
@@ -401,49 +407,47 @@ public struct ADEThinkingDisclosure: View {
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
+    VStack(alignment: .leading, spacing: 8) {
       Button(action: onToggle) {
-        HStack(spacing: 6) {
-          Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.secondary)
+        HStack(spacing: 5) {
           if isStreaming {
             ProgressView().controlSize(.mini)
             Text("Thinking...")
-              .font(.caption.bold())
+              .font(.system(size: 12.5))
               .foregroundStyle(.secondary)
           } else {
-            Image(systemName: "brain.head.profile")
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-            Text("Thought · \(reasoning.count) chars")
-              .font(.caption.bold())
+            Text("Thought for a while")
+              .font(.system(size: 12.5))
               .foregroundStyle(.secondary)
           }
+          Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.tertiary)
           Spacer()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
 
       if isExpanded {
         HStack(alignment: .top, spacing: 10) {
-          RoundedRectangle(cornerRadius: 1.5)
-            .fill(Color.secondary.opacity(0.35))
-            .frame(width: 2)
+          RoundedRectangle(cornerRadius: 1)
+            .fill(Color.white.opacity(0.16))
+            .frame(width: 1.5)
           Text(reasoning)
-            .font(.caption)
+            .font(.system(size: 12.5))
             .foregroundStyle(.secondary)
             .lineSpacing(3)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.leading, 10)
+        .padding(.leading, 4)
         .padding(.vertical, 2)
       }
+
+      Divider()
+        .background(Color.white.opacity(0.08))
+        .opacity(0.28)
     }
   }
 }
@@ -462,52 +466,53 @@ public struct ADEToolCallListView: View {
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: 4) {
+    VStack(alignment: .leading, spacing: 3) {
       ForEach(toolCalls) { step in
         let expanded = expandedIds.contains(step.id)
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 4) {
           Button {
-            onToggle(step.id)
+            if !step.output.isEmpty {
+              onToggle(step.id)
+            }
           } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
               Group {
                 if step.status == "running" {
                   ProgressView().controlSize(.mini)
                 } else if step.status == "error" {
-                  Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
+                  Image(systemName: "xmark.circle").foregroundStyle(Color.red.opacity(0.85))
                 } else {
-                  Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                  Image(systemName: "checkmark.circle").foregroundStyle(Color.green.opacity(0.75))
                 }
               }
-              .font(.caption)
+              .font(.system(size: 11))
 
               Text(step.name)
-                .font(.system(.caption, design: .monospaced).bold())
-                .foregroundStyle(.primary)
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
 
               if !step.argsSummary.isEmpty {
                 Text(step.argsSummary)
-                  .font(.system(.caption2, design: .monospaced))
-                  .foregroundStyle(.secondary)
+                  .font(.system(size: 11.5, design: .monospaced))
+                  .foregroundStyle(.tertiary)
                   .lineLimit(1)
               }
 
-              Spacer()
+              Spacer(minLength: 8)
 
               if !step.output.isEmpty {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                  .font(.system(size: 9, weight: .semibold))
+                  .font(.system(size: 9, weight: .medium))
                   .foregroundStyle(.tertiary)
               }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 2)
+            .padding(.vertical, 3)
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
 
           if expanded && !step.output.isEmpty {
-            Divider().opacity(0.4)
             ScrollView(.horizontal, showsIndicators: false) {
               Text(step.output)
                 .font(.system(size: 11.5, design: .monospaced))
@@ -517,14 +522,11 @@ public struct ADEToolCallListView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: 200)
+            .background(Color.white.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .padding(.leading, 18)
           }
         }
-        .background(Color.secondary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(
-          RoundedRectangle(cornerRadius: 8)
-            .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-        )
       }
     }
   }
@@ -560,8 +562,8 @@ public struct ADEAssistantActionStrip: View {
           Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
           Text(isCopied ? "Copied" : "Copy")
         }
-        .font(.caption2)
-        .foregroundStyle(isCopied ? Color.green : Color.secondary)
+        .font(.system(size: 11.5))
+        .foregroundStyle(isCopied ? Color.green.opacity(0.9) : Color.secondary)
       }
       .buttonStyle(.plain)
 
@@ -570,7 +572,7 @@ public struct ADEAssistantActionStrip: View {
           Image(systemName: "text.quote")
           Text("Quote")
         }
-        .font(.caption2)
+        .font(.system(size: 11.5))
         .foregroundStyle(.secondary)
       }
       .buttonStyle(.plain)
@@ -581,7 +583,7 @@ public struct ADEAssistantActionStrip: View {
             Image(systemName: "arrow.clockwise")
             Text("Retry")
           }
-          .font(.caption2)
+          .font(.system(size: 11.5))
           .foregroundStyle(.secondary)
         }
         .buttonStyle(.plain)
@@ -589,22 +591,19 @@ public struct ADEAssistantActionStrip: View {
 
       Spacer()
 
-      HStack(spacing: 8) {
-        if !msg.modelLabel.isEmpty {
-          Text(msg.modelLabel)
-            .font(.system(.caption2, design: .monospaced))
-            .foregroundStyle(.tertiary)
-        }
-        if msg.turnCachePct > 0 {
-          Text("cache \(msg.turnCachePct)%")
-            .font(.system(.caption2, design: .monospaced))
-            .foregroundStyle(Color.green.opacity(0.85))
-        }
-        if msg.turnCostUsd > 0 {
-          Text(String(format: "$%.4f", msg.turnCostUsd))
-            .font(.system(.caption2, design: .monospaced))
-            .foregroundStyle(.tertiary)
-        }
+      if msg.turnCachePct > 0 || msg.turnCostUsd > 0 {
+        let metaText: String = {
+          if msg.turnCachePct > 0 && msg.turnCostUsd > 0 {
+            return String(format: "cache %d%% · $%.4f", msg.turnCachePct, msg.turnCostUsd)
+          } else if msg.turnCachePct > 0 {
+            return "cache \(msg.turnCachePct)%"
+          } else {
+            return String(format: "$%.4f", msg.turnCostUsd)
+          }
+        }()
+        Text(metaText)
+          .font(.system(size: 11, design: .monospaced))
+          .foregroundStyle(.tertiary)
       }
     }
     .padding(.top, 2)
@@ -638,48 +637,19 @@ public struct ADEEmptyChatHero: View {
     VStack(spacing: 18) {
       ZStack {
         Circle()
-          .fill(
-            LinearGradient(
-              colors: [Color.accentColor.opacity(0.28), Color.teal.opacity(0.20)],
-              startPoint: .topLeading,
-              endPoint: .bottomTrailing
-            )
-          )
-          .frame(width: 56, height: 56)
+          .fill(Color(red: 0.36, green: 0.44, blue: 0.72).opacity(0.18))
+          .frame(width: 46, height: 46)
         Image(systemName: "cpu.fill")
-          .font(.system(size: 24, weight: .semibold))
-          .foregroundStyle(Color.accentColor)
+          .font(.system(size: 20, weight: .medium))
+          .foregroundStyle(Color(red: 0.56, green: 0.65, blue: 0.92))
       }
 
-      VStack(spacing: 6) {
-        Text("Alien Harness ADE")
-          .font(.title2.bold())
-        HStack(spacing: 8) {
-          Label(workspaceName, systemImage: "folder")
-          Text("·")
-          Text(modelLabel)
-            .font(.system(.caption, design: .monospaced))
-          if agulPureAlien {
-            Text("agul=pure-alien")
-              .font(.system(.caption2, design: .monospaced).bold())
-              .foregroundStyle(.green)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 2)
-              .background(Color.green.opacity(0.14))
-              .clipShape(Capsule())
-          }
-          if liveLlmReady {
-            Text("Live")
-              .font(.caption2.bold())
-              .foregroundStyle(.blue)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 2)
-              .background(Color.blue.opacity(0.14))
-              .clipShape(Capsule())
-          }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
+      VStack(spacing: 5) {
+        Text("Alien Harness")
+          .font(.title2.weight(.semibold))
+        Text("\(workspaceName) · \(modelLabel)")
+          .font(.system(size: 12.5))
+          .foregroundStyle(.secondary)
       }
 
       LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
@@ -708,7 +678,7 @@ public struct ADEEmptyChatHero: View {
           prompt: "/cost"
         )
       }
-      .frame(maxWidth: 620)
+      .frame(maxWidth: 560)
       .padding(.top, 4)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -721,22 +691,23 @@ public struct ADEEmptyChatHero: View {
     } label: {
       HStack(alignment: .top, spacing: 10) {
         Image(systemName: icon)
-          .font(.callout)
-          .foregroundStyle(Color.accentColor)
-          .frame(width: 20)
+          .font(.system(size: 13))
+          .foregroundStyle(Color.secondary)
+          .frame(width: 18)
+          .padding(.top, 1)
         VStack(alignment: .leading, spacing: 2) {
-          Text(title).font(.callout.bold()).foregroundStyle(.primary)
-          Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+          Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
+          Text(subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
         }
         Spacer()
       }
       .padding(12)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Color.secondary.opacity(0.06))
+      .background(Color.white.opacity(0.035))
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(
         RoundedRectangle(cornerRadius: 12)
-          .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+          .stroke(Color.white.opacity(0.08), lineWidth: 1)
       )
     }
     .buttonStyle(.plain)

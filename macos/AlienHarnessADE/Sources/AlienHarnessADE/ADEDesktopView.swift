@@ -7,15 +7,21 @@ import AlienHarnessADECore
 @Observable
 public final class ADEViewModel {
   public var showSidebar = true
-  public var showRightDock = true
+  public var showRightDock = false
   public var showPalette = false
   public var showModelsSheet = false
   public var showImportSheet = false
   public var showProtocolsSheet = false
   public var showTouchCanvas = false
+  public var activeMainPanel = "conversation"
+  public var showSidebarSearch = false
+  public var showFilterPopover = false
+  public var showModePopover = false
+  public var showModelPopover = false
+  public var collapsedWorkspaces: Set<String> = []
   public var protocolSnippetTab = "Zed ACP"
   public var copiedNotice = ""
-  public var leftSidebarWidth: CGFloat = 276
+  public var leftSidebarWidth: CGFloat = 256
   public var rightDockWidth: CGFloat = 316
   public var rightTab = "Files"
   public var draftPrompt = ""
@@ -56,48 +62,49 @@ public struct ADEDesktopView: View {
     self.protocols = protocols
   }
 
+  private let sidebarBg = Color(red: 0.128, green: 0.138, blue: 0.160)
+  private let canvasBg = Color(red: 0.086, green: 0.090, blue: 0.102)
+  private let composerBg = Color(red: 0.122, green: 0.127, blue: 0.142)
+  private let userBubbleBg = Color(red: 0.175, green: 0.184, blue: 0.208)
+  private let hairlineColor = Color.white.opacity(0.08)
+
   public var body: some View {
-    VStack(spacing: 0) {
-      toolbarBar
-      Divider()
-      GeometryReader { geo in
-        let totalW = geo.size.width
-        let leftW: CGFloat = vm.showSidebar ? min(max(vm.leftSidebarWidth, 220), 360) : 0
-        let rightW: CGFloat = vm.showRightDock ? min(max(vm.rightDockWidth, 260), 440) : 0
-        let divCount: CGFloat = (vm.showSidebar ? 1 : 0) + (vm.showRightDock ? 1 : 0)
-        let centerW = max(360, totalW - leftW - rightW - divCount * 5)
+    GeometryReader { geo in
+      let totalW = geo.size.width
+      let leftW: CGFloat = vm.showSidebar ? min(max(vm.leftSidebarWidth, 220), 340) : 0
+      let rightW: CGFloat = vm.showRightDock ? min(max(vm.rightDockWidth, 260), 440) : 0
+      let divCount: CGFloat = (vm.showSidebar ? 1 : 0) + (vm.showRightDock ? 1 : 0)
+      let centerW = max(380, totalW - leftW - rightW - divCount * 5)
 
-        HStack(spacing: 0) {
-          if vm.showSidebar {
-            leftSessionsSidebar
-              .frame(width: leftW)
-              .frame(maxHeight: .infinity)
-              .background(Color(nsColor: .windowBackgroundColor))
-
-            dragHandle(isLeft: true)
-          }
-
-          centerChatStage
-            .frame(width: centerW)
+      HStack(spacing: 0) {
+        if vm.showSidebar {
+          leftSessionsSidebar
+            .frame(width: leftW)
             .frame(maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(sidebarBg)
 
-          if vm.showRightDock {
-            dragHandle(isLeft: false)
-
-            rightDockSidebar
-              .frame(width: rightW)
-              .frame(maxHeight: .infinity)
-              .background(Color(nsColor: .windowBackgroundColor))
-          }
+          dragHandle(isLeft: true)
         }
-        .frame(width: totalW, height: geo.size.height, alignment: .leading)
+
+        centerChatStage
+          .frame(width: centerW)
+          .frame(maxHeight: .infinity)
+          .background(canvasBg)
+
+        if vm.showRightDock {
+          dragHandle(isLeft: false)
+
+          rightDockSidebar
+            .frame(width: rightW)
+            .frame(maxHeight: .infinity)
+            .background(sidebarBg)
+        }
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      Divider()
-      statusBar
+      .frame(width: totalW, height: geo.size.height, alignment: .leading)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .ignoresSafeArea(.container, edges: .top)
+    .preferredColorScheme(.dark)
     .sheet(isPresented: $vm.showPalette) { commandPaletteSheet }
     .sheet(isPresented: $vm.showModelsSheet) { modelsSettingsSheet }
     .sheet(isPresented: $vm.showImportSheet) { sessionImportSheet }
@@ -113,9 +120,9 @@ public struct ADEDesktopView: View {
 
   private func dragHandle(isLeft: Bool) -> some View {
     ZStack {
-      Color(nsColor: .windowBackgroundColor)
+      canvasBg
       Rectangle()
-        .fill(Color(nsColor: .separatorColor))
+        .fill(hairlineColor)
         .frame(width: 1)
     }
     .frame(width: 5)
@@ -124,7 +131,7 @@ public struct ADEDesktopView: View {
       DragGesture(minimumDistance: 1)
         .onChanged { value in
           if isLeft {
-            vm.leftSidebarWidth = min(max(vm.leftSidebarWidth + value.translation.width, 220), 360)
+            vm.leftSidebarWidth = min(max(vm.leftSidebarWidth + value.translation.width, 220), 340)
           } else {
             vm.rightDockWidth = min(max(vm.rightDockWidth - value.translation.width, 260), 440)
           }
@@ -134,6 +141,7 @@ public struct ADEDesktopView: View {
 
   private var hiddenShortcutButtons: some View {
     Group {
+      Button("") { startNewChat() }.keyboardShortcut("n", modifiers: .command)
       Button("") { vm.showPalette.toggle() }.keyboardShortcut("k", modifiers: .command)
       Button("") { vm.showSidebar.toggle() }.keyboardShortcut("b", modifiers: .command)
       Button("") { vm.showRightDock.toggle() }.keyboardShortcut("j", modifiers: .command)
@@ -145,133 +153,7 @@ public struct ADEDesktopView: View {
     .hidden()
   }
 
-  // MARK: - Top Window Bar
-
-  private var toolbarBar: some View {
-    HStack(spacing: 10) {
-      Button {
-        vm.showSidebar.toggle()
-      } label: {
-        Image(systemName: "sidebar.left")
-      }
-      .buttonStyle(.borderless)
-      .help("Toggle Sessions Sidebar (Cmd+B)")
-
-      Button {
-        chooseWorkspaceFolder()
-      } label: {
-        Label(URL(fileURLWithPath: client.workspacePath).lastPathComponent, systemImage: "folder")
-          .font(.caption.bold())
-          .padding(.horizontal, 8)
-          .padding(.vertical, 3)
-          .background(Color.secondary.opacity(0.12))
-          .clipShape(Capsule())
-      }
-      .buttonStyle(.plain)
-      .help("Switch workspace folder (\(client.workspacePath))")
-
-      Button {
-        startNewChat()
-      } label: {
-        Label("New Chat", systemImage: "square.and.pencil")
-      }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-
-      Spacer()
-
-      if let active = sessionStore.selectedSession {
-        HStack(spacing: 5) {
-          Image(systemName: active.source.sfSymbol)
-            .font(.caption)
-            .foregroundStyle(active.source.accentColor)
-          Text(active.title)
-            .font(.callout.bold())
-            .lineLimit(1)
-        }
-        .frame(maxWidth: 320)
-      } else {
-        Text("Alien Harness ADE")
-          .font(.callout.bold())
-      }
-
-      Spacer()
-
-      Button {
-        vm.copiedNotice = ""
-        vm.showProtocolsSheet = true
-      } label: {
-        HStack(spacing: 4) {
-          Circle().fill(protocols.acpRunning ? Color.green : Color.gray).frame(width: 6, height: 6)
-          Text("ACP")
-          Circle().fill(protocols.mcpRunning ? Color.green : Color.gray).frame(width: 6, height: 6)
-          Text("MCP")
-        }
-        .font(.caption2.bold())
-      }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-      .help("Open ACP v1 & MCP 2025-03-26 Server Control Panel")
-
-      Button {
-        vm.showImportSheet = true
-      } label: {
-        if sessionStore.isSyncing {
-          HStack(spacing: 4) {
-            ProgressView().controlSize(.mini)
-            Text("Sync \(Int(sessionStore.syncProgress * 100))%")
-          }
-        } else {
-          Label("Import (\(sessionStore.sessions.count))", systemImage: "arrow.triangle.2.circlepath.circle")
-        }
-      }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-
-      Button {
-        openModelsSheet()
-      } label: {
-        Label("\(catalog.currentProvider?.name ?? catalog.config.provider) / \(catalog.config.model)", systemImage: "slider.horizontal.3")
-          .lineLimit(1)
-      }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-
-      Button { vm.showPalette = true } label: {
-        Label("Cmd+K", systemImage: "magnifyingglass")
-      }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
-
-      Button {
-        vm.showRightDock.toggle()
-      } label: {
-        Image(systemName: "sidebar.right")
-      }
-      .buttonStyle(.borderless)
-      .help("Toggle Right Dock (Cmd+J)")
-
-      HStack(spacing: 4) {
-        Circle()
-          .fill(
-            !client.connected
-              ? Color.gray
-              : (client.liveLlmEnabled ? Color.green : Color.orange)
-          )
-          .frame(width: 7, height: 7)
-        Text(
-          !client.connected
-            ? "Offline"
-            : (client.liveLlmEnabled ? "Live LLM" : "Local Only")
-        )
-        .font(.caption2)
-        .foregroundStyle(.secondary)
-      }
-    }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 8)
-    .background(.bar)
-  }
+  // MARK: - Helpers
 
   private func chooseWorkspaceFolder() {
     let panel = NSOpenPanel()
@@ -297,6 +179,8 @@ public struct ADEDesktopView: View {
 
   private func startNewChat() {
     sessionStore.selectedSessionId = nil
+    vm.activeMainPanel = "conversation"
+    vm.showTouchCanvas = false
     client.messages = []
     vm.expandedThinkingIds.removeAll()
     vm.expandedToolIds.removeAll()
@@ -327,94 +211,432 @@ public struct ADEDesktopView: View {
     vm.draftPrompt = ""
   }
 
-  // MARK: - Left Column: DSH-Style Multi-Source Sessions Sidebar
+  // MARK: - Left Column: Minimal DSH-Aligned Sidebar & Workspace Tree
 
   private var leftSessionsSidebar: some View {
-    let counts = sessionStore.countBySource
-    let items = sessionStore.filteredSessions
-    return VStack(spacing: 6) {
-      HStack(spacing: 6) {
-        if sessionStore.isSyncing {
-          ProgressView(value: sessionStore.syncProgress)
-            .controlSize(.small)
-          Text("\(Int(sessionStore.syncProgress * 100))%")
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-        } else {
-          Label("Sessions · Last Active ↓", systemImage: "clock.arrow.circlepath")
-            .font(.caption.bold())
-          Spacer()
-          Text("\(items.count)/\(sessionStore.sessions.count)")
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
+    let activeWs = URL(fileURLWithPath: client.workspacePath).lastPathComponent
+    let grouped = groupedSessionsByWorkspace(activeWorkspace: activeWs)
+
+    return VStack(spacing: 0) {
+      // Integrated macOS traffic-light chrome row
+      HStack {
+        Spacer().frame(width: 76)
+        Spacer()
         Button {
-          Task { await sessionStore.syncAllSources() }
+          vm.showSidebar.toggle()
         } label: {
-          Image(systemName: "arrow.clockwise")
+          Image(systemName: "sidebar.left")
+            .font(.system(size: 13))
+            .foregroundStyle(.secondary)
+            .frame(width: 26, height: 26)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
-        .disabled(sessionStore.isSyncing)
-        .help("Sync sessions from all ADE/IDE sources")
+        .buttonStyle(.plain)
+        .help("Toggle Sidebar (⌘B)")
       }
-      .padding(.horizontal, 10)
-      .padding(.top, 10)
+      .padding(.trailing, 10)
+      .frame(height: 38)
 
-      TextField("Filter title, workspace, model...", text: $sessionStore.searchQuery)
-        .textFieldStyle(.roundedBorder)
-        .controlSize(.small)
-        .padding(.horizontal, 10)
+      // Brand row
+      HStack(spacing: 7) {
+        Image(systemName: "cpu.fill")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(Color(red: 0.56, green: 0.65, blue: 0.92))
+        Text("Alien Harness")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(.primary)
+        Text("ADE")
+          .font(.system(size: 9.5, weight: .semibold))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 5)
+          .padding(.vertical, 1.5)
+          .overlay(
+            RoundedRectangle(cornerRadius: 4)
+              .stroke(Color.white.opacity(0.22), lineWidth: 1)
+          )
+        Spacer()
+      }
+      .padding(.horizontal, 14)
+      .padding(.top, 2)
+      .padding(.bottom, 12)
 
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 4) {
-          Button {
-            sessionStore.selectedSource = nil
-          } label: {
-            Text("All \(sessionStore.sessions.count)")
-              .font(.caption2.bold())
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(sessionStore.selectedSource == nil ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12))
-              .clipShape(Capsule())
+      // Full-width New Session button
+      Button {
+        startNewChat()
+      } label: {
+        HStack(spacing: 7) {
+          Image(systemName: "plus.circle")
+            .font(.system(size: 13))
+          Text("New Session")
+            .font(.system(size: 13, weight: .medium))
+          Spacer()
+          Text("⌘N")
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .overlay(
+          RoundedRectangle(cornerRadius: 9)
+            .stroke(Color.white.opacity(0.06), lineWidth: 1)
+        )
+      }
+      .buttonStyle(.plain)
+      .padding(.horizontal, 12)
+      .padding(.bottom, 10)
+
+      // Primary nav entries (Plugins, Sync & Import)
+      VStack(spacing: 2) {
+        sidebarNavRow(
+          icon: "puzzlepiece.extension",
+          label: "Plugins",
+          active: vm.activeMainPanel == "plugins",
+          trailingText: nil,
+          spinning: false
+        ) {
+          vm.activeMainPanel = (vm.activeMainPanel == "plugins" ? "conversation" : "plugins")
+        }
+
+        sidebarNavRow(
+          icon: "arrow.triangle.2.circlepath",
+          label: "Sync & Import",
+          active: false,
+          trailingText: sessionStore.isSyncing
+            ? "\(Int(sessionStore.syncProgress * 100))%"
+            : (sessionStore.sessions.isEmpty ? nil : "\(sessionStore.sessions.count)"),
+          spinning: sessionStore.isSyncing
+        ) {
+          vm.showImportSheet = true
+        }
+      }
+      .padding(.horizontal, 8)
+      .padding(.bottom, 12)
+
+      // Workspace section header with 3 quiet icon actions
+      HStack(spacing: 4) {
+        Text("Workspace")
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(.secondary)
+        Spacer()
+        Button {
+          withAnimation(.easeOut(duration: 0.14)) {
+            vm.showSidebarSearch.toggle()
           }
-          .buttonStyle(.plain)
+        } label: {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 12))
+            .foregroundStyle(vm.showSidebarSearch || !sessionStore.searchQuery.isEmpty ? Color.primary : Color.secondary)
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Search sessions")
 
-          ForEach(SessionSourceKind.allCases) { src in
-            let cnt = counts[src] ?? 0
-            if cnt > 0 || sessionStore.selectedSource == src {
-              Button {
-                sessionStore.selectedSource = (sessionStore.selectedSource == src) ? nil : src
-              } label: {
-                HStack(spacing: 3) {
-                  Image(systemName: src.sfSymbol)
-                    .font(.caption2)
-                    .foregroundStyle(src.accentColor)
-                  Text("\(src.shortBadge) \(cnt)")
-                    .font(.caption2)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(sessionStore.selectedSource == src ? src.accentColor.opacity(0.25) : Color.secondary.opacity(0.10))
-                .clipShape(Capsule())
-              }
-              .buttonStyle(.plain)
-              .help(src.displayName)
+        Button {
+          vm.showFilterPopover.toggle()
+        } label: {
+          ZStack(alignment: .topTrailing) {
+            Image(systemName: "line.3.horizontal.decrease")
+              .font(.system(size: 12))
+              .foregroundStyle(sessionStore.hasActiveFilters ? Color.primary : Color.secondary)
+              .frame(width: 22, height: 22)
+              .contentShape(Rectangle())
+            if sessionStore.hasActiveFilters {
+              Circle()
+                .fill(Color(red: 0.45, green: 0.58, blue: 0.96))
+                .frame(width: 5, height: 5)
+                .offset(x: -2, y: 2)
             }
           }
         }
-        .padding(.horizontal, 10)
+        .buttonStyle(.plain)
+        .help("Filter sessions")
+        .popover(isPresented: $vm.showFilterPopover, arrowEdge: .trailing) {
+          sessionFilterPopover
+        }
+
+        Button {
+          chooseWorkspaceFolder()
+        } label: {
+          Image(systemName: "folder.badge.plus")
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Switch workspace folder")
+      }
+      .padding(.horizontal, 14)
+      .padding(.bottom, 6)
+
+      if vm.showSidebarSearch {
+        HStack(spacing: 6) {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 11))
+            .foregroundStyle(.tertiary)
+          TextField("Search sessions...", text: $sessionStore.searchQuery)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+          if !sessionStore.searchQuery.isEmpty {
+            Button {
+              sessionStore.searchQuery = ""
+            } label: {
+              Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.white.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
       }
 
-      VStack(spacing: 4) {
-        HStack(spacing: 4) {
+      // Workspace tree session list
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 2) {
+          ForEach(grouped, id: \.workspace) { group in
+            let isCollapsed = vm.collapsedWorkspaces.contains(group.workspace)
+            Button {
+              if isCollapsed {
+                vm.collapsedWorkspaces.remove(group.workspace)
+              } else {
+                vm.collapsedWorkspaces.insert(group.workspace)
+              }
+            } label: {
+              HStack(spacing: 6) {
+                Image(systemName: isCollapsed ? "folder" : "folder.fill")
+                  .font(.system(size: 11))
+                  .foregroundStyle(group.isActive ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary)
+                Text(group.workspace)
+                  .font(.system(size: 12.5, weight: group.isActive ? .medium : .regular))
+                  .foregroundStyle(group.isActive ? Color.primary : Color.secondary)
+                  .lineLimit(1)
+                Spacer()
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                  .font(.system(size: 9))
+                  .foregroundStyle(.tertiary)
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 5)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !isCollapsed {
+              if group.sessions.isEmpty {
+                if grouped.count == 1 && sessionStore.sessions.isEmpty {
+                  Text("No sessions yet")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, 26)
+                    .padding(.vertical, 4)
+                }
+              } else {
+                ForEach(group.sessions, id: \.uniqueKey) { sess in
+                  sessionRowView(sess)
+                }
+              }
+            }
+          }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 10)
+      }
+
+      Rectangle()
+        .fill(hairlineColor)
+        .frame(height: 1)
+
+      // Bottom pinned footer (Settings + ACP·MCP)
+      HStack(spacing: 8) {
+        Button {
+          openModelsSheet()
+        } label: {
+          HStack(spacing: 7) {
+            Image(systemName: "gearshape")
+              .font(.system(size: 12.5))
+              .foregroundStyle(.secondary)
+            Text(catalog.currentProvider?.name ?? "Settings")
+              .font(.system(size: 12.5))
+              .foregroundStyle(.primary)
+              .lineLimit(1)
+            Circle()
+              .fill(client.liveLlmEnabled ? Color.green.opacity(0.85) : Color.orange.opacity(0.85))
+              .frame(width: 6, height: 6)
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Models, Providers & API Keys")
+
+        Spacer()
+
+        Button {
+          vm.copiedNotice = ""
+          vm.showProtocolsSheet = true
+        } label: {
+          HStack(spacing: 4) {
+            Circle()
+              .fill((protocols.acpRunning || protocols.mcpRunning) ? Color.green.opacity(0.85) : Color.gray)
+              .frame(width: 5, height: 5)
+            Text("ACP·MCP")
+              .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+              .foregroundStyle(.secondary)
+          }
+          .padding(.horizontal, 6)
+          .padding(.vertical, 3)
+          .background(Color.white.opacity(0.05))
+          .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .help("ACP v1 & MCP 2025-03-26 Servers")
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 10)
+    }
+  }
+
+  private func sidebarNavRow(
+    icon: String,
+    label: String,
+    active: Bool,
+    trailingText: String?,
+    spinning: Bool,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 8) {
+        Image(systemName: icon)
+          .font(.system(size: 12.5))
+          .foregroundStyle(active ? Color.primary : Color.secondary)
+          .frame(width: 16)
+        Text(label)
+          .font(.system(size: 13))
+          .foregroundStyle(active ? Color.primary : Color.secondary)
+        Spacer()
+        if spinning {
+          ProgressView().controlSize(.mini)
+        }
+        if let txt = trailingText {
+          Text(txt)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.tertiary)
+        }
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+      .background(active ? Color.white.opacity(0.10) : Color.clear)
+      .clipShape(RoundedRectangle(cornerRadius: 8))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+
+  private func groupedSessionsByWorkspace(activeWorkspace: String) -> [(workspace: String, sessions: [ImportedSession], isActive: Bool)] {
+    let items = sessionStore.filteredSessions
+    var map: [String: [ImportedSession]] = [:]
+    var latest: [String: Date] = [:]
+    for sess in items {
+      let ws = sess.workspace.isEmpty ? activeWorkspace : sess.workspace
+      map[ws, default: []].append(sess)
+      if let cur = latest[ws] {
+        if sess.lastActive > cur { latest[ws] = sess.lastActive }
+      } else {
+        latest[ws] = sess.lastActive
+      }
+    }
+    if map[activeWorkspace] == nil {
+      map[activeWorkspace] = []
+      latest[activeWorkspace] = .distantFuture
+    }
+    let orderedKeys = map.keys.sorted { a, b in
+      if a == activeWorkspace { return true }
+      if b == activeWorkspace { return false }
+      let da = latest[a] ?? .distantPast
+      let db = latest[b] ?? .distantPast
+      if da != db { return da > db }
+      return a < b
+    }
+    return orderedKeys.map { key in
+      (workspace: key, sessions: map[key] ?? [], isActive: key == activeWorkspace)
+    }
+  }
+
+  private var sessionFilterPopover: some View {
+    let counts = sessionStore.countBySource
+    return VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("Filter Sessions").font(.callout.weight(.semibold))
+        Spacer()
+        if sessionStore.hasActiveFilters {
+          Button("Reset") { sessionStore.clearFilters() }
+            .buttonStyle(.borderless)
+            .font(.caption)
+        }
+      }
+
+      Divider()
+
+      Text("Source").font(.caption2).foregroundStyle(.secondary)
+      LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 5)], alignment: .leading, spacing: 5) {
+        Button {
+          sessionStore.selectedSource = nil
+        } label: {
+          Text("All \(sessionStore.sessions.count)")
+            .font(.caption2.weight(.medium))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .background(sessionStore.selectedSource == nil ? Color.white.opacity(0.16) : Color.white.opacity(0.06))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+
+        ForEach(SessionSourceKind.allCases) { src in
+          let cnt = counts[src] ?? 0
+          if cnt > 0 || sessionStore.selectedSource == src {
+            Button {
+              sessionStore.selectedSource = (sessionStore.selectedSource == src) ? nil : src
+            } label: {
+              HStack(spacing: 3) {
+                Image(systemName: src.sfSymbol)
+                  .font(.system(size: 9))
+                  .foregroundStyle(src.accentColor)
+                Text("\(src.shortBadge) \(cnt)")
+                  .font(.caption2)
+                  .lineLimit(1)
+              }
+              .frame(maxWidth: .infinity)
+              .padding(.vertical, 4)
+              .background(sessionStore.selectedSource == src ? src.accentColor.opacity(0.24) : Color.white.opacity(0.06))
+              .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+
+      HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("Time").font(.caption2).foregroundStyle(.secondary)
           Picker("Time", selection: $sessionStore.timeRange) {
             ForEach(SessionTimeRange.allCases) { tr in
               Text(tr.rawValue).tag(tr)
             }
           }
           .labelsHidden()
-          .controlSize(.mini)
-
+          .controlSize(.small)
+        }
+        VStack(alignment: .leading, spacing: 3) {
+          Text("Status").font(.caption2).foregroundStyle(.secondary)
           Picker("Status", selection: $sessionStore.selectedStatus) {
             Text("All").tag("all")
             Text("Active").tag("active")
@@ -422,19 +644,18 @@ public struct ADEDesktopView: View {
             Text("Archived").tag("archived")
           }
           .labelsHidden()
-          .controlSize(.mini)
-
-          Toggle("Pin", isOn: $sessionStore.pinnedOnly)
-            .toggleStyle(.button)
-            .controlSize(.mini)
-
-          if sessionStore.hasActiveFilters {
-            Button("Reset") { sessionStore.clearFilters() }
-              .buttonStyle(.borderless)
-              .font(.caption2)
-          }
+          .controlSize(.small)
         }
-        if !sessionStore.availableWorkspaces.isEmpty {
+        Spacer()
+        Toggle("Pinned", isOn: $sessionStore.pinnedOnly)
+          .toggleStyle(.checkbox)
+          .font(.caption)
+          .padding(.top, 14)
+      }
+
+      if !sessionStore.availableWorkspaces.isEmpty {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("Workspace").font(.caption2).foregroundStyle(.secondary)
           Picker("Workspace", selection: $sessionStore.selectedWorkspace) {
             Text("All workspaces").tag("")
             ForEach(sessionStore.availableWorkspaces, id: \.self) { ws in
@@ -442,92 +663,55 @@ public struct ADEDesktopView: View {
             }
           }
           .labelsHidden()
-          .controlSize(.mini)
+          .controlSize(.small)
         }
-      }
-      .padding(.horizontal, 10)
-
-      Divider()
-
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 4) {
-          if items.isEmpty {
-            Text(sessionStore.isSyncing ? "Scanning local ADE/IDE stores..." : "No matching sessions")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .padding(12)
-          } else {
-            ForEach(items, id: \.uniqueKey) { sess in
-              sessionRowView(sess)
-            }
-          }
-        }
-        .padding(8)
       }
     }
+    .padding(14)
+    .frame(width: 280)
   }
 
   private func sessionRowView(_ sess: ImportedSession) -> some View {
     let selected = (sessionStore.selectedSessionId == sess.uniqueKey)
-    return HStack(alignment: .top, spacing: 8) {
-      ZStack {
-        RoundedRectangle(cornerRadius: 6)
-          .fill(sess.source.accentColor.opacity(0.18))
-          .frame(width: 24, height: 24)
-        Image(systemName: sess.source.sfSymbol)
-          .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(sess.source.accentColor)
-      }
-      .help(sess.source.displayName)
+    return HStack(spacing: 7) {
+      Image(systemName: sess.source.sfSymbol)
+        .font(.system(size: 11))
+        .foregroundStyle(sess.source.accentColor.opacity(0.85))
+        .frame(width: 14)
+        .help(sess.source.displayName)
 
-      VStack(alignment: .leading, spacing: 2) {
-        HStack(spacing: 4) {
-          Text(sess.title)
-            .font(.caption.bold())
-            .lineLimit(1)
-          Spacer()
-          Text(sess.relativeLastActive())
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
-        HStack(spacing: 4) {
-          Text(sess.source.shortBadge)
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(sess.source.accentColor)
-          Text("· \(sess.workspace)")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-          Spacer()
-          Text("\(sess.messageCount)m")
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.tertiary)
-          Button {
-            sessionStore.togglePin(uniqueKey: sess.uniqueKey)
-          } label: {
-            Image(systemName: sess.pinned ? "star.fill" : "star")
-              .font(.system(size: 9))
-              .foregroundStyle(sess.pinned ? .yellow : .secondary)
-          }
-          .buttonStyle(.plain)
-        }
+      Text(sess.title)
+        .font(.system(size: 12.5))
+        .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.86))
+        .lineLimit(1)
+
+      Spacer(minLength: 4)
+
+      if sess.pinned {
+        Image(systemName: "star.fill")
+          .font(.system(size: 8.5))
+          .foregroundStyle(Color.yellow.opacity(0.8))
       }
+
+      Text(sess.relativeLastActive())
+        .font(.system(size: 10.5))
+        .foregroundStyle(.tertiary)
     }
-    .padding(6)
-    .background(selected ? sess.source.accentColor.opacity(0.14) : Color.secondary.opacity(0.05))
-    .clipShape(RoundedRectangle(cornerRadius: 7))
-    .overlay(
-      RoundedRectangle(cornerRadius: 7)
-        .stroke(selected ? sess.source.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
-    )
+    .padding(.leading, 22)
+    .padding(.trailing, 8)
+    .padding(.vertical, 6)
+    .background(selected ? Color.white.opacity(0.10) : Color.clear)
+    .clipShape(RoundedRectangle(cornerRadius: 8))
     .contentShape(Rectangle())
     .onTapGesture {
+      vm.activeMainPanel = "conversation"
+      vm.showTouchCanvas = false
       sessionStore.selectedSessionId = sess.uniqueKey
       let loaded = sessionStore.loadMessages(for: sess, maxMessages: 80)
       var nextMessages: [ADEChatMessage] = [
         ADEChatMessage(
           role: "system",
-          content: "[\(sess.source.shortBadge)] \(sess.title) · workspace: \(sess.workspace) · \(loaded.count) messages loaded · last active: \(sess.relativeLastActive())"
+          content: "[\(sess.source.shortBadge)] \(sess.title) · \(loaded.count) messages · \(sess.relativeLastActive())"
         )
       ]
       if loaded.isEmpty {
@@ -545,88 +729,114 @@ public struct ADEDesktopView: View {
       }
       client.messages = nextMessages
     }
+    .contextMenu {
+      Button(sess.pinned ? "Unpin Session" : "Pin Session") {
+        sessionStore.togglePin(uniqueKey: sess.uniqueKey)
+      }
+      Button("Switch Workspace...") {
+        chooseWorkspaceFolder()
+      }
+    }
   }
 
-  // MARK: - Center Column: DSH-Style Main Chat Stage & Floating Composer
+  // MARK: - Center Column: Minimal DSH-Aligned Chat Stage & Composer
 
   private var centerChatStage: some View {
     let wsName = URL(fileURLWithPath: client.workspacePath).lastPathComponent
+    let headerTitle: String = {
+      if vm.activeMainPanel == "plugins" { return "Plugins & Extensions" }
+      if let active = sessionStore.selectedSession { return active.title }
+      return wsName
+    }()
+
     return VStack(spacing: 0) {
-      // Minimal DSH Conversation Header
+      // Single Minimal Conversation Header (44px)
       HStack(spacing: 10) {
-        if let active = sessionStore.selectedSession {
-          Image(systemName: active.source.sfSymbol)
-            .font(.caption)
-            .foregroundStyle(active.source.accentColor)
-          Text(active.title)
-            .font(.caption.bold())
-            .lineLimit(1)
-          Text(active.workspace)
-            .font(.caption2)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.secondary.opacity(0.10))
-            .clipShape(Capsule())
-        } else {
-          Label("New Conversation", systemImage: "bubble.left.and.text.bubble.right")
-            .font(.caption.bold())
-          if client.sessionId != "disconnected" {
-            Text(String(client.sessionId.prefix(16)))
-              .font(.system(.caption2, design: .monospaced))
-              .foregroundStyle(.tertiary)
+        if !vm.showSidebar {
+          Spacer().frame(width: 76)
+          Button {
+            vm.showSidebar.toggle()
+          } label: {
+            Image(systemName: "sidebar.left")
+              .font(.system(size: 13))
+              .foregroundStyle(.secondary)
           }
+          .buttonStyle(.plain)
+          .help("Show Sidebar (⌘B)")
+
+          Button {
+            startNewChat()
+          } label: {
+            Image(systemName: "square.and.pencil")
+              .font(.system(size: 13))
+              .foregroundStyle(.secondary)
+          }
+          .buttonStyle(.plain)
+          .help("New Session (⌘N)")
         }
+
+        Text(headerTitle)
+          .font(.system(size: 13.5, weight: .medium))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+
         Spacer()
+
         Button {
           vm.showSessionPopover.toggle()
         } label: {
           Image(systemName: "info.circle")
-            .font(.callout)
+            .font(.system(size: 13.5))
             .foregroundStyle(.secondary)
+            .frame(width: 26, height: 26)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("Session Details & Actions")
         .popover(isPresented: $vm.showSessionPopover, arrowEdge: .bottom) {
           sessionInfoPopover
         }
-        Picker("", selection: $vm.showTouchCanvas) {
-          Text("Chat").tag(false)
-          Text("AlienTouch").tag(true)
+
+        Button {
+          vm.showRightDock.toggle()
+        } label: {
+          Image(systemName: "sidebar.right")
+            .font(.system(size: 13.5))
+            .foregroundStyle(vm.showRightDock ? Color.primary : Color.secondary)
+            .frame(width: 26, height: 26)
+            .contentShape(Rectangle())
         }
-        .pickerStyle(.segmented)
-        .frame(width: 148)
-        .controlSize(.mini)
+        .buttonStyle(.plain)
+        .help("Toggle Right Dock (⌘J)")
       }
       .padding(.horizontal, 16)
-      .padding(.vertical, 8)
-      .background(Color.secondary.opacity(0.04))
+      .frame(height: 44)
 
-      Divider()
+      Rectangle()
+        .fill(hairlineColor)
+        .frame(height: 1)
 
-      if !client.liveLlmEnabled && client.provider != "ollama" {
-        HStack(spacing: 10) {
+      if !client.liveLlmEnabled && client.provider != "ollama" && vm.activeMainPanel != "plugins" {
+        HStack(spacing: 8) {
           Image(systemName: "key.fill")
-            .foregroundStyle(.orange)
-          VStack(alignment: .leading, spacing: 1) {
-            Text("\(client.apiKeyEnv) not configured — Live LLM is paused")
-              .font(.caption.bold())
-            Text("Local commands (/graph, /map, /fleet, /cost) work offline. Add your key to enable \(catalog.currentProvider?.name ?? client.provider) / \(client.modelId).")
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-              .lineLimit(2)
-          }
+            .font(.system(size: 11))
+            .foregroundStyle(Color.orange.opacity(0.9))
+          Text("\(client.apiKeyEnv) missing — offline mode")
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
           Spacer()
-          Button("Configure \(client.apiKeyEnv)") {
+          Button("Add Key") {
             openModelsSheet()
           }
-          .buttonStyle(.borderedProminent)
-          .tint(.orange)
-          .controlSize(.small)
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.12))
-        Divider()
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.10))
+        Rectangle()
+          .fill(hairlineColor)
+          .frame(height: 1)
       }
 
       if !client.lastError.isEmpty {
@@ -650,14 +860,17 @@ public struct ADEDesktopView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
         .background(Color.red.opacity(0.10))
-        Divider()
+        Rectangle()
+          .fill(hairlineColor)
+          .frame(height: 1)
       }
 
-      if vm.showTouchCanvas {
+      if vm.activeMainPanel == "plugins" {
+        pluginsMainPanel
+      } else if vm.showTouchCanvas {
         AlienHarnessADETouchRootView(store: vm.touchStore)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
-        // Auto-scrolling DSH editorial thread or Welcome Hero
         if client.messages.isEmpty && client.actionCards.isEmpty {
           ADEEmptyChatHero(
             workspaceName: wsName,
@@ -673,7 +886,7 @@ public struct ADEDesktopView: View {
         } else {
           ScrollViewReader { proxy in
             ScrollView {
-              VStack(alignment: .leading, spacing: 20) {
+              VStack(alignment: .leading, spacing: 22) {
                 ForEach(Array(client.messages.enumerated()), id: \.element.id) { idx, msg in
                   chatMessageBubble(msg, index: idx)
                 }
@@ -686,9 +899,9 @@ public struct ADEDesktopView: View {
                   .frame(height: 4)
                   .id("chat-bottom")
               }
-              .frame(maxWidth: 800, alignment: .leading)
+              .frame(maxWidth: 740, alignment: .leading)
               .padding(.horizontal, 28)
-              .padding(.vertical, 22)
+              .padding(.vertical, 24)
               .frame(maxWidth: .infinity, alignment: .center)
             }
             .onChange(of: client.messages.count) { _, _ in
@@ -703,13 +916,81 @@ public struct ADEDesktopView: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
 
-        // DSH-style Floating Composer Card
         floatingComposer
-          .frame(maxWidth: 820)
-          .padding(.horizontal, 22)
+          .frame(maxWidth: 740)
+          .padding(.horizontal, 24)
           .padding(.bottom, 16)
           .frame(maxWidth: .infinity, alignment: .center)
       }
+    }
+  }
+
+  private var pluginsMainPanel: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 14) {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Plugins & Extensions")
+              .font(.title3.weight(.semibold))
+            Text("Manage built-in ADE plugins and local protocol gateways.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          Button("Open ACP / MCP Servers") {
+            vm.copiedNotice = ""
+            vm.showProtocolsSheet = true
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          Button("Back to Chat") {
+            vm.activeMainPanel = "conversation"
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+        }
+
+        VStack(spacing: 0) {
+          ForEach(Array(client.plugins.enumerated()), id: \.element.id) { idx, plugin in
+            HStack(spacing: 12) {
+              Image(systemName: "puzzlepiece.extension")
+                .font(.system(size: 14))
+                .foregroundStyle(plugin.enabled ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary)
+                .frame(width: 24)
+              VStack(alignment: .leading, spacing: 2) {
+                Text(plugin.title)
+                  .font(.system(size: 13.5, weight: .medium))
+                Text("\(plugin.slot) · \(plugin.tier)\(plugin.core ? " · core" : "")")
+                  .font(.caption2)
+                  .foregroundStyle(.secondary)
+              }
+              Spacer()
+              Toggle("", isOn: Binding(
+                get: { plugin.enabled },
+                set: { _ in client.togglePlugin(id: plugin.id) }
+              ))
+              .labelsHidden()
+              .disabled(plugin.core && plugin.enabled)
+              .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            if idx < client.plugins.count - 1 {
+              Rectangle().fill(hairlineColor).frame(height: 1)
+            }
+          }
+        }
+        .background(Color.white.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+          RoundedRectangle(cornerRadius: 12)
+            .stroke(hairlineColor, lineWidth: 1)
+        )
+      }
+      .frame(maxWidth: 740, alignment: .leading)
+      .padding(.horizontal, 28)
+      .padding(.vertical, 24)
+      .frame(maxWidth: .infinity, alignment: .center)
     }
   }
 
@@ -721,25 +1002,43 @@ public struct ADEDesktopView: View {
       Group {
         detailRow("Session", client.sessionId)
         detailRow("Workspace", URL(fileURLWithPath: client.workspacePath).lastPathComponent)
-        detailRow("Mode", client.activeMode)
+        detailRow("Mode", modeDisplayLabel(client.activeMode))
         detailRow("Model", "\(client.provider)/\(client.modelId)")
+        detailRow("AGUL Kernel", client.agulKernel.isPureAlienActive ? "pure-alien" : "fallback")
         detailRow("Messages", "\(client.messages.count)")
         detailRow("Tokens", "in \(client.totalInputTokens) · out \(client.totalOutputTokens) · cache \(client.totalCacheReadTokens)")
         detailRow("Cache Hit", "\(client.cacheHitPct)%")
         detailRow("Cost", String(format: "$%.5f", client.totalCostUsd))
+        detailRow("Sessions / Cmds", "\(sessionStore.sessions.count) / \(client.commands.count)")
       }
       Divider()
-      HStack {
+      Toggle("AlienTouch Canvas", isOn: $vm.showTouchCanvas)
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .font(.caption)
+      Divider()
+      HStack(spacing: 6) {
+        Button {
+          vm.showSessionPopover = false
+          vm.showPalette = true
+        } label: {
+          Label("Palette", systemImage: "magnifyingglass")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+
         Button {
           copySessionMarkdown()
           vm.showSessionPopover = false
         } label: {
-          Label("Copy Markdown", systemImage: "doc.on.doc")
+          Label("Copy MD", systemImage: "doc.on.doc")
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
+
         Spacer()
-        Button("Clear Chat") {
+
+        Button("Clear") {
           startNewChat()
           vm.showSessionPopover = false
         }
@@ -748,7 +1047,7 @@ public struct ADEDesktopView: View {
       }
     }
     .padding(14)
-    .frame(width: 300)
+    .frame(width: 320)
   }
 
   private func detailRow(_ label: String, _ value: String) -> some View {
@@ -793,26 +1092,20 @@ public struct ADEDesktopView: View {
         HStack {
           Spacer(minLength: 80)
           Text(msg.content)
-            .font(.body)
+            .font(.system(size: 14))
+            .foregroundStyle(.white)
             .lineSpacing(3)
             .textSelection(.enabled)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 15)
             .padding(.vertical, 10)
-            .background(Color.accentColor.opacity(0.16))
+            .background(userBubbleBg)
             .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(
-              RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.accentColor.opacity(0.24), lineWidth: 1)
-            )
-            .frame(maxWidth: 580, alignment: .trailing)
+            .frame(maxWidth: 540, alignment: .trailing)
         }
       )
     }
 
-    // DSH Editorial Assistant Turn (full-width clean prose, NO outer border box)
-    let displayModel = msg.modelLabel.isEmpty
-      ? "\(catalog.currentProvider?.name ?? client.provider) · \(client.modelId)"
-      : msg.modelLabel
+    // DSH Editorial Assistant Turn (quiet prose, no repeated model header)
     let thinkExpanded = vm.expandedThinkingIds.contains(msg.id) || (msg.isStreaming && vm.showReasoning)
     let prevUserPrompt: String? = {
       for j in stride(from: index - 1, through: 0, by: -1) {
@@ -823,24 +1116,6 @@ public struct ADEDesktopView: View {
 
     return AnyView(
       VStack(alignment: .leading, spacing: 10) {
-        HStack(spacing: 6) {
-          Image(systemName: "cpu.fill")
-            .font(.caption2)
-            .foregroundStyle(Color.accentColor)
-          Text(displayModel)
-            .font(.caption.bold())
-            .foregroundStyle(.secondary)
-          if msg.isStreaming {
-            Circle()
-              .fill(Color.green)
-              .frame(width: 6, height: 6)
-            Text("streaming")
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-          }
-          Spacer()
-        }
-
         if !msg.reasoning.isEmpty && vm.showReasoning {
           ADEThinkingDisclosure(
             reasoning: msg.reasoning,
@@ -932,6 +1207,16 @@ public struct ADEDesktopView: View {
     return []
   }
 
+  private func modeDisplayLabel(_ mode: String) -> String {
+    switch mode {
+    case "plan": return "Read Only"
+    case "act": return "Workspace Write"
+    case "architect": return "Architect"
+    case "review": return "Review"
+    default: return mode.capitalized
+    }
+  }
+
   private var floatingComposer: some View {
     let canSend = !vm.draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     return VStack(spacing: 6) {
@@ -945,7 +1230,7 @@ public struct ADEDesktopView: View {
               HStack(spacing: 8) {
                 Image(systemName: cand.icon)
                   .font(.caption2)
-                  .foregroundStyle(Color.accentColor)
+                  .foregroundStyle(.secondary)
                   .frame(width: 14)
                 Text(cand.label)
                   .font(.system(.caption, design: .monospaced).bold())
@@ -963,85 +1248,157 @@ public struct ADEDesktopView: View {
           }
         }
         .padding(6)
-        .background(.regularMaterial)
+        .background(composerBg)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.22)))
-        .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.18), radius: 8, y: 2)
       }
 
-      VStack(spacing: 10) {
-        TextField("Message \(catalog.currentProvider?.name ?? client.provider) / \(client.modelId), type / for commands, or @ for files...", text: $vm.draftPrompt, axis: .vertical)
+      VStack(spacing: 12) {
+        TextField("Describe what you want to build, / commands, or @ files", text: $vm.draftPrompt, axis: .vertical)
           .textFieldStyle(.plain)
           .lineLimit(1...6)
-          .font(.body)
+          .font(.system(size: 13.5))
           .onSubmit {
             submitDraftPrompt()
           }
 
         HStack(spacing: 8) {
-          Picker("Mode", selection: $client.activeMode) {
-            Text("Plan").tag("plan")
-            Text("Act").tag("act")
-            Text("Arch").tag("architect")
-            Text("Rev").tag("review")
-          }
-          .labelsHidden()
-          .pickerStyle(.segmented)
-          .frame(width: 186)
-          .controlSize(.small)
-          .onChange(of: client.activeMode) { _, newMode in
-            client.applyModeChange(newMode, apiKeyOverride: catalog.resolveApiKey(for: catalog.config.provider))
-          }
-
-          Button {
-            openModelsSheet()
+          // Left 1: '+' actions menu
+          Menu {
+            Button("Switch Workspace Folder...") { chooseWorkspaceFolder() }
+            Button("Sync & Import Sessions...") { vm.showImportSheet = true }
+            Button("Command Palette (⌘K)") { vm.showPalette = true }
+            Divider()
+            Button("Clear Chat") { startNewChat() }
           } label: {
-            HStack(spacing: 4) {
-              Circle()
-                .fill(client.liveLlmEnabled ? Color.green : Color.orange)
-                .frame(width: 6, height: 6)
-              Text(catalog.config.model)
-                .font(.caption2.monospaced())
+            Image(systemName: "plus")
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(.secondary)
+              .frame(width: 26, height: 26)
+              .background(Color.white.opacity(0.07))
+              .clipShape(Circle())
+          }
+          .menuStyle(.borderlessButton)
+          .menuIndicator(.hidden)
+          .fixedSize()
+          .help("Workspace & Session Actions")
+
+          // Left 2: Permission / mode picker
+          Button {
+            vm.showModePopover.toggle()
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: "shield")
+                .font(.system(size: 11.5))
+              Text(modeDisplayLabel(client.activeMode))
+                .font(.system(size: 12))
+              Image(systemName: "chevron.down")
+                .font(.system(size: 9))
+                .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 8)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
             .padding(.vertical, 4)
-            .background(Color.secondary.opacity(0.12))
-            .clipShape(Capsule())
+            .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-
-          Button {
-            vm.showReasoning.toggle()
-          } label: {
-            HStack(spacing: 4) {
-              Image(systemName: "brain.head.profile")
-              Text("Think")
+          .help("Permission & agent mode")
+          .popover(isPresented: $vm.showModePopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+              ForEach([
+                ("plan", "Read Only", "Inspect & plan without edits"),
+                ("act", "Workspace Write", "Edit files & run commands"),
+                ("architect", "Architect", "Design & scoped implementation"),
+                ("review", "Review", "Read-only code review"),
+              ], id: \.0) { value, label, desc in
+                Button {
+                  client.activeMode = value
+                  client.applyModeChange(value, apiKeyOverride: catalog.resolveApiKey(for: catalog.config.provider))
+                  vm.showModePopover = false
+                } label: {
+                  HStack(spacing: 8) {
+                    Image(systemName: client.activeMode == value ? "checkmark" : "")
+                      .font(.system(size: 10, weight: .semibold))
+                      .frame(width: 12)
+                    VStack(alignment: .leading, spacing: 1) {
+                      Text(label).font(.system(size: 12.5, weight: .medium))
+                      Text(desc).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                  }
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 6)
+                  .background(client.activeMode == value ? Color.white.opacity(0.08) : Color.clear)
+                  .clipShape(RoundedRectangle(cornerRadius: 6))
+                  .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+              }
             }
-            .font(.caption2.bold())
-            .foregroundStyle(vm.showReasoning ? Color.accentColor : Color.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(vm.showReasoning ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.10))
-            .clipShape(Capsule())
+            .padding(8)
+            .frame(width: 228)
           }
-          .buttonStyle(.plain)
-          .help("Toggle reasoning/thinking blocks")
 
           Spacer()
 
-          if client.cacheHitPct > 0 || client.totalCostUsd > 0 {
-            Text(String(format: "cache %d%% · $%.4f", client.cacheHitPct, client.totalCostUsd))
-              .font(.system(.caption2, design: .monospaced))
-              .foregroundStyle(.secondary)
+          // Right 1: Model + Thinking selector
+          Button {
+            vm.showModelPopover.toggle()
+          } label: {
+            HStack(spacing: 5) {
+              Text("\(catalog.config.model) \(vm.showReasoning ? "Think" : "Fast")")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+              Image(systemName: "chevron.down")
+                .font(.system(size: 9))
+                .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help("Model & reasoning mode")
+          .popover(isPresented: $vm.showModelPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+              Toggle("Thinking Mode", isOn: $vm.showReasoning)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .font(.system(size: 12.5))
+              Divider()
+              Button {
+                vm.showModelPopover = false
+                openModelsSheet()
+              } label: {
+                HStack(spacing: 6) {
+                  Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 11.5))
+                  Text("Models & API Keys...")
+                    .font(.system(size: 12.5))
+                  Spacer()
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+            }
+            .padding(12)
+            .frame(width: 210)
           }
 
+          // Right 2: Circular send / stop button
           if client.busy {
             Button {
               client.sendCommand(type: "abort")
             } label: {
-              Image(systemName: "stop.circle.fill")
-                .font(.system(size: 24))
-                .foregroundStyle(.red)
+              ZStack {
+                Circle()
+                  .fill(Color.red.opacity(0.85))
+                  .frame(width: 30, height: 30)
+                Image(systemName: "stop.fill")
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(.white)
+              }
             }
             .buttonStyle(.plain)
             .help("Stop generating")
@@ -1049,9 +1406,14 @@ public struct ADEDesktopView: View {
             Button {
               submitDraftPrompt()
             } label: {
-              Image(systemName: "arrow.up.circle.fill")
-                .font(.system(size: 24))
-                .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.45))
+              ZStack {
+                Circle()
+                  .fill(canSend ? Color(red: 0.36, green: 0.45, blue: 0.68) : Color.white.opacity(0.10))
+                  .frame(width: 30, height: 30)
+                Image(systemName: "arrow.up")
+                  .font(.system(size: 13, weight: .semibold))
+                  .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.6))
+              }
             }
             .buttonStyle(.plain)
             .disabled(!canSend)
@@ -1060,13 +1422,12 @@ public struct ADEDesktopView: View {
         }
       }
       .padding(14)
-      .background(.regularMaterial)
+      .background(composerBg)
       .clipShape(RoundedRectangle(cornerRadius: 16))
       .overlay(
         RoundedRectangle(cornerRadius: 16)
-          .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
+          .stroke(hairlineColor, lineWidth: 1)
       )
-      .shadow(color: Color.black.opacity(0.10), radius: 10, y: 3)
     }
   }
 
@@ -1111,7 +1472,6 @@ public struct ADEDesktopView: View {
       ("CodeGraph", "Graph", "point.3.connected.trianglepath.dotted"),
       ("Goal", "Goal", "flag.checkered"),
       ("Team", "Team", "person.3"),
-      ("Plugins", "Exts", "puzzlepiece.extension"),
     ]
     return VStack(spacing: 0) {
       HStack(spacing: 2) {
@@ -1121,12 +1481,12 @@ public struct ADEDesktopView: View {
           } label: {
             VStack(spacing: 2) {
               Image(systemName: icon).font(.system(size: 11))
-              Text(label).font(.system(size: 9, weight: .semibold))
+              Text(label).font(.system(size: 9.5, weight: .medium))
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .background(vm.rightTab == id ? Color.accentColor.opacity(0.20) : Color.clear)
-            .foregroundStyle(vm.rightTab == id ? Color.accentColor : Color.secondary)
+            .padding(.vertical, 6)
+            .background(vm.rightTab == id ? Color.white.opacity(0.10) : Color.clear)
+            .foregroundStyle(vm.rightTab == id ? Color.primary : Color.secondary)
             .clipShape(RoundedRectangle(cornerRadius: 6))
           }
           .buttonStyle(.plain)
@@ -1134,8 +1494,8 @@ public struct ADEDesktopView: View {
         }
       }
       .padding(.horizontal, 6)
-      .padding(.vertical, 5)
-      Divider()
+      .frame(height: 44)
+      Rectangle().fill(hairlineColor).frame(height: 1)
       ScrollView {
         VStack(alignment: .leading, spacing: 8) {
           switch vm.rightTab {
@@ -1227,29 +1587,6 @@ public struct ADEDesktopView: View {
         .padding(10)
       }
     }
-  }
-
-  // MARK: - Bottom Status Bar
-
-  private var statusBar: some View {
-    HStack(spacing: 16) {
-      Text("mode=\(client.activeMode)")
-      Text("agent=\(client.busy ? "busy" : "idle")")
-      Text("agul=\(client.agulKernel.isPureAlienActive ? "pure-alien" : "fallback")")
-        .foregroundStyle(client.agulKernel.isPureAlienActive ? Color.green : Color.orange)
-      Text("model=\(client.provider)/\(client.modelId)")
-      Spacer()
-      Text("sessions=\(sessionStore.sessions.count)")
-      Text("commands=\(client.commands.count)")
-      Text("invalid=\(client.invalidEventCount)")
-      Text(String(format: "cost=$%.4f", client.totalCostUsd))
-      Text("cache=\(client.cacheHitPct)%")
-    }
-    .font(.system(.caption2, design: .monospaced))
-    .foregroundStyle(.secondary)
-    .padding(.horizontal, 12)
-    .padding(.vertical, 4)
-    .background(.bar)
   }
 
   // MARK: - Modal Sheets
@@ -1644,7 +1981,7 @@ public struct ADEDesktopView: View {
           }
           Text("HTTP: http://127.0.0.1:\(protocols.mcpPort)/mcp").font(.system(.caption, design: .monospaced))
           Text("Stdio: --mcp --workspace <dir>").font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-          Text("6 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
+          Text("10 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }
