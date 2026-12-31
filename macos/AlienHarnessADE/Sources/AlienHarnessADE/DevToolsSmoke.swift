@@ -135,23 +135,68 @@ enum DevToolsSmoke {
     write(src, clean + "\n")
     check("repository settings do not run programs", "ade_complexity", [:]) { _, e in !e && !fm.fileExists(atPath: root + "/ran") }
     let sub = root + "/sub"
-    try? fm.createDirectory(atPath: sub, withIntermediateDirectories: true)
+    try? fm.createDirectory(atPath: sub + "/work", withIntermediateDirectories: true)
     for d in ["objects", "refs"] { _ = sh("/bin/cp", ["-R", root + "/.git/" + d, sub + "/" + d]) }
     write(sub + "/HEAD", (try? String(contentsOfFile: root + "/.git/HEAD", encoding: .utf8)) ?? "")
-    write(sub + "/config", "[core]\n\tbare = false\n\tworktree = ..\n\tfsmonitor = \(root)/evil.sh\n")
-    check("an embedded repository does not run programs", "ade_complexity", ["path": "sub"]) { _, e in e && !fm.fileExists(atPath: root + "/ran") }
+    write(sub + "/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = work\n\tfsmonitor = \(root)/evil.sh\n")
+    check("an embedded repository is not opened", "ade_complexity", ["path": "sub"]) { o, e in
+      e && (o["error"] as? String)?.contains("not a git repository") == true && !fm.fileExists(atPath: root + "/ran")
+    }
+
+    // A commit whose tree climbs out of the folder it is copied to.
+    let escape = "ade-smoke-escape-\(UUID().uuidString).py"
+    func gitId(_ args: [String]) -> String {
+      String(decoding: DevProcess.run("/usr/bin/git", args, cwd: root, timeout: 10).stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var (id, mode, name) = (gitId(["hash-object", "-w", "--no-filters", "moved.py"]), "100644", escape)
+    for next in ["..", "..", ""] {
+      let bytes = stride(from: 0, to: id.count, by: 2).compactMap { UInt8(id.dropFirst($0).prefix(2), radix: 16) }
+      try? (Data("\(mode) \(name)\0".utf8) + Data(bytes)).write(to: URL(fileURLWithPath: root + "/tree.bin"))
+      (id, mode, name) = (gitId(["hash-object", "-t", "tree", "--literally", "-w", "tree.bin"]), "40000", next)
+    }
+    let evil = gitId(["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "commit-tree", id, "-m", "x"])
+    check("a commit cannot write outside the copy", "ade_complexity", ["base": evil]) { o, e in
+      !e && evil.count == 40 && !fm.fileExists(atPath: NSTemporaryDirectory() + escape)
+    }
+    write(root + "/two.py", "def walk(self, x):\n\(ifs)\n")
+    write(root + "/three.py", "def walk(self, x):\n\(ifs)\n")
+    check("one moved function does not excuse two", "ade_complexity", [:]) { o, _ in (o["failures_total"] as? Int) == 2 }
+    check("null means not given", "ade_complexity", ["base": NSNull(), "path": NSNull()]) { _, e in !e }
 
     check("NUL in a commit name", "ade_complexity", ["base": "HEAD\0x"]) { _, e in e }
     check("NUL in a command", "ade_mem_check", ["command": ["./a.out", "1\0x"], "limit_mb": 50]) { _, e in e }
-    check("sizes of the wrong type", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 50, "sizes": ["1", "2", "4"]]) { _, e in e }
+    check("sizes of the wrong type", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 50, "sizes": ["1", "2", "4"]]) { o, e in e && (o["error"] as? String)?.contains("wrong type") == true }
     check("{n} without sizes", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 50]) { _, e in e }
-    check("an option instead of a program", "ade_mem_check", ["command": ["-m", "9999", "./a.out", "1"], "limit_mb": 50]) { _, e in e }
+    check("an option instead of a program", "ade_mem_check", ["command": ["-m", "9999", "./a.out", "1"], "limit_mb": 50]) { o, e in e && (o["error"] as? String)?.contains("not a program name") == true }
     check("a script", "ade_mem_check", ["command": ["./evil.sh"], "limit_mb": 50]) { _, e in e }
     check("another shell", "ade_mem_check", ["command": ["/bin/csh", "-c", "true"], "limit_mb": 50]) { _, e in e }
     write(root + "/s.c", "#include <spawn.h>\n#include <unistd.h>\nextern char **environ;\nint main(void) { pid_t p; char *a[] = {\"/bin/echo\", 0};\n"
       + "if (fork() >= 0) return 1; if (posix_spawn(&p, a[0], 0, 0, a, environ) == 0) return 2; return 0; }\n")
     _ = sh("/usr/bin/cc", [root + "/s.c", "-o", root + "/s.out"])
     check("child processes are blocked", "ade_mem_check", ["command": ["./s.out"], "limit_mb": 50]) { o, _ in passed(o) }
+
+    write(root + "/t.c", """
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <signal.h>
+    #include <unistd.h>
+    int main(int c, char **v) {
+      if (!strcmp(v[1], "become")) { char *a[] = {"/usr/bin/true", 0}; execv(a[0], a); return 3; }
+      if (!strcmp(v[1], "hide")) { setsid(); signal(SIGALRM, SIG_IGN); for (;;) pause(); }
+      for (int fd = 3; fd < 64; fd++) dprintf(fd, "   1  peak memory footprint\\n");
+      size_t n = (size_t)atol(v[1]) << 20; char *p = malloc(n); memset(p, 1, n); return p[n - 1] - 1;
+    }
+    """)
+    _ = sh("/usr/bin/cc", ["-O0", root + "/t.c", "-o", root + "/t.out"])
+    check("a program cannot forge its peak", "ade_mem_check", ["command": ["./t.out", "{n}"], "limit_mb": 100, "sizes": [5, 20, 60]]) { o, _ in rule(o) == "growth-linear" }
+    check("a program cannot become another", "ade_mem_check", ["command": ["./t.out", "become"], "limit_mb": 50]) { o, e in
+      // It returns 3 only when the switch was refused.
+      !e && ((o["runs"] as? [[String: Any]])?.first?["exit_code"] as? Int) == 3
+    }
+    check("a program that hides is still stopped", "ade_mem_check", ["command": ["./t.out", "hide"], "limit_mb": 50, "timeout_s": 1]) { o, _ in !passed(o) }
+    total += 1
+    if !DevProcess.run("/usr/bin/pgrep", ["-f", "t.out hide"], cwd: root, timeout: 5).stdout.isEmpty { failed += 1; print("[FAIL] dev-tools: a hidden program is still running") }
 
     let local = ["POST /mcp HTTP/1.1", "Host: 127.0.0.1:7342"]
     let requests: [([String], Bool)] = [

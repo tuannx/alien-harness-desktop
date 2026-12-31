@@ -127,8 +127,8 @@ public final class ADEDevTools: @unchecked Sendable {
     defer { try? FileManager.default.removeItem(atPath: tmp) }
     let changed = try copyChanged(commit: commit, root: root, to: tmp)
 
-    let old = try measure(tmp + "/base", files: changed.before)
-    let new = try measure(tmp + "/head", files: changed.after)
+    let old = try measure(tmp + "/base", files: changed.before, names: changed.names)
+    let new = try measure(tmp + "/head", files: changed.after, names: changed.names)
 
     // A function that left its old place may only have moved, so its old numbers still count.
     var moved: [String: [Metrics]] = [:]
@@ -138,11 +138,19 @@ public final class ADEDevTools: @unchecked Sendable {
     var checked = 0
     var failures: [[String: Any]] = []
     for (key, list) in new.functions.sorted(by: { $0.key < $1.key }) {
-      let before = old.functions[key] ?? moved[Self.shortName(key)] ?? []
+      let file = key.components(separatedBy: "::")[0]
       // Overloads share a name: compare the busiest with the busiest, and so on.
-      let olds = before.sorted { ($0.branches, $0.lines) > ($1.branches, $1.lines) }
-      for (i, f) in list.sorted(by: { ($0.branches, $0.lines) > ($1.branches, $1.lines) }).enumerated() {
-        let o = i < olds.count ? olds[i] : Metrics(branches: 0, loops: 0, lines: 0)
+      func busiestFirst(_ m: [Metrics]) -> [Metrics] { m.sorted { ($0.branches, $0.lines) > ($1.branches, $1.lines) } }
+      var olds = busiestFirst(old.functions[key] ?? [])
+      if olds.isEmpty, let candidates = moved[Self.shortName(key)] {
+        // Each old function explains one new one.
+        olds = Array(busiestFirst(candidates).prefix(list.count))
+        moved[Self.shortName(key)] = Array(busiestFirst(candidates).dropFirst(list.count))
+      }
+      for (i, f) in busiestFirst(list).enumerated() {
+        // In a long file, the old length of a simple function can be unknown; do not call it new.
+        let unseen = Metrics(branches: 0, loops: 0, lines: old.longFiles.contains(file) ? f.lines : 0)
+        let o = i < olds.count ? olds[i] : unseen
         guard let v = kernel.devGate("dev_complexity_verdict", [
           "cyc0": o.branches, "cyc1": f.branches, "loop0": o.loops, "loop1": f.loops, "loc0": o.lines, "loc1": f.lines,
         ]) else { throw Failure(message: "The Alien kernel is unavailable, so nothing was judged.") }
@@ -173,17 +181,19 @@ public final class ADEDevTools: @unchecked Sendable {
   }
 
   /// Reads every function in `files`. A file counts as measured only when each function found has real numbers.
-  private func measure(_ tree: String, files: [String]) throws
-    -> (functions: [String: [Metrics]], filesMeasured: Set<String>, lengthUnknown: Int)
+  private func measure(_ tree: String, files: [String], names: [String: String]) throws
+    -> (functions: [String: [Metrics]], filesMeasured: Set<String>, longFiles: Set<String>, lengthUnknown: Int)
   {
-    guard !files.isEmpty else { return ([:], [], 0) }
+    guard !files.isEmpty else { return ([:], [], [], 0) }
     let handle = try execute("graph_ingest", ["path": tree, "lang": "auto"])["handle"] as? String ?? ""
     var functions: [String: [Metrics]] = [:]
     var measured = Set<String>()
+    var longFiles = Set<String>()
     var lengthUnknown = 0
     for file in files {
+      guard let name = names[file] else { continue }
       func query(_ filter: [String: Any]) throws -> (found: [[String: Any]], missing: Int) {
-        let r = try execute("graph_hotspots", ["handle": handle, "path_prefix": file, "limit": 100].merging(filter) { $1 })
+        let r = try execute("graph_hotspots", ["handle": handle, "path_prefix": name, "limit": 100].merging(filter) { $1 })
         let found = (r["hotspots"] as? [[String: Any]]) ?? []
         return (found, max(0, ((r["total_matched"] as? Int) ?? found.count) - found.count))
       }
@@ -193,6 +203,7 @@ public final class ADEDevTools: @unchecked Sendable {
       var overLimitMissing = 0
       if missing > 0 {
         lengthUnknown += missing
+        longFiles.insert(file)
         for filter in [["min_cyclomatic": 16], ["min_cyclomatic": 0, "min_loop_depth": 3]] {
           let more = try query(filter)
           found += more.found
@@ -201,29 +212,32 @@ public final class ADEDevTools: @unchecked Sendable {
       }
       var seen = Set<Int>()
       var real = 0, empty = 0
-      for f in found where (f["path"] as? String) == file {
+      for f in found where (f["path"] as? String) == name {
         guard let node = f["node"] as? Int, seen.insert(node).inserted else { continue }
         let m = Metrics(branches: (f["cyclomatic"] as? Int) ?? 0, loops: (f["max_loop_depth"] as? Int) ?? 0, lines: (f["loc"] as? Int) ?? 0)
         // Some languages list a function without measuring it.
         if m.branches == 0 { empty += 1; continue }
         real += 1
-        functions["\(file)::\((f["fqn"] as? String) ?? (f["name"] as? String) ?? "?")", default: []].append(m)
+        let stem = (name as NSString).deletingPathExtension
+        let own = ((f["fqn"] as? String) ?? (f["name"] as? String) ?? "?").components(separatedBy: "::").filter { $0 != name && $0 != stem }
+        functions[([file] + own).joined(separator: "::"), default: []].append(m)
       }
       if real > 0, empty == 0, overLimitMissing == 0 { measured.insert(file) }
     }
-    return (functions, measured, lengthUnknown)
+    return (functions, measured, longFiles, lengthUnknown)
   }
 
   private static let codeExtensions: Set<String> = [
-    "aln", "als", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "kt", "kts", "java", "py", "go", "c", "h", "cc", "cpp", "cxx",
+    "aln", "als", "rs", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "kt", "kts", "java", "py", "go", "c", "h", "cc", "cpp", "cxx",
     "hpp", "hh", "cu", "php", "swift", "m", "mm", "metal", "cs", "rb", "sh", "bash", "zsh", "zig", "lua", "scala", "hs", "ml",
     "ex", "exs", "erl", "dart", "r", "jl", "pl", "vue", "svelte",
   ]
 
   /// Copies changed code files into `to`/base and `to`/head. Reads raw blobs and raw files:
   /// `git diff` and `git archive` would apply filters and attributes, which a repository can use to run commands.
+  /// Copies get generated names: a path stored in git may contain `..` and point anywhere.
   private func copyChanged(commit: String, root: String, to tmp: String) throws
-    -> (before: [String], after: [String], thirdParty: Int)
+    -> (before: [String], after: [String], names: [String: String], thirdParty: Int)
   {
     let fm = FileManager.default
     func isCode(_ p: String) -> Bool { Self.codeExtensions.contains((p as NSString).pathExtension.lowercased()) }
@@ -236,18 +250,29 @@ public final class ADEDevTools: @unchecked Sendable {
       blobs.append((String(parts[1]), String(meta[2])))
     }
     let listed = try git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root)
+    // A tracked folder may have been replaced by a link that leads outside the repository.
+    var plainFolders: [String: Bool] = [:]
+    func isPlain(_ folder: String) -> Bool {
+      if folder.isEmpty { return true }
+      if let known = plainFolders[folder] { return known }
+      let v = Self.real(root + "/" + folder).lowercased() == (root + "/" + folder).lowercased()
+      plainFolders[folder] = v
+      return v
+    }
     let head = Set(listed.split(separator: "\0").map(String.init).filter(isCode)).filter {
       var st = stat()
-      return lstat(root + "/" + $0, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+      return lstat(root + "/" + $0, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && isPlain(($0 as NSString).deletingLastPathComponent)
     }
     let ids = tmp + "/ids"
     try blobs.map { $0.oid + "\n" }.joined().write(toFile: ids, atomically: false, encoding: .utf8)
     let raw = try gitData(["cat-file", "--batch"], root, input: ids)
 
+    var names: [String: String] = [:]
+    for tree in ["base", "head"] { try fm.createDirectory(atPath: "\(tmp)/\(tree)", withIntermediateDirectories: false) }
     func put(_ data: Data, _ tree: String, _ path: String) throws {
-      let dest = "\(tmp)/\(tree)/\(path)"
-      try fm.createDirectory(atPath: (dest as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-      try data.write(to: URL(fileURLWithPath: dest))
+      let name = names[path] ?? String(format: "f%07d.", names.count) + (path as NSString).pathExtension
+      names[path] = name
+      try data.write(to: URL(fileURLWithPath: "\(tmp)/\(tree)/\(name)"))
     }
     var before: [String] = [], after: [String] = [], same = Set<String>()
     var at = raw.startIndex
@@ -270,7 +295,7 @@ public final class ADEDevTools: @unchecked Sendable {
       try put(try Data(contentsOf: URL(fileURLWithPath: root + "/" + path)), "head", path)
       after.append(path)
     }
-    return (before, after, third.count)
+    return (before, after, names, third.count)
   }
 
   // MARK: - Memory
@@ -282,19 +307,20 @@ public final class ADEDevTools: @unchecked Sendable {
     guard let command: [String] = try Self.arg(args, "command"), let given = command.first else {
       throw Failure(message: "command must be a list: the program, then its arguments")
     }
-    let sizes: [Int] = try Self.arg(args, "sizes") ?? []
+    let givenSizes: [Int]? = try Self.arg(args, "sizes")
+    let sizes = givenSizes ?? []
     let growth: String = try Self.arg(args, "growth") ?? "flat"
     let placeholder = command.dropFirst().contains { $0.contains("{n}") }
-    guard sizes.isEmpty ? !placeholder && args["sizes"] == nil : sizes.count == 3 && placeholder else {
+    guard sizes.isEmpty ? !placeholder && givenSizes == nil : sizes.count == 3 && placeholder else {
       throw Failure(message: "To check growth, give exactly three sizes and use {n} in the arguments")
     }
     guard ["flat", "linear"].contains(growth) else { throw Failure(message: "growth must be flat or linear") }
-    let program = try Self.resolveProgram(given, root: root)
+    let (program, realProgram) = try Self.resolveProgram(given, root: root)
     let requested: Int = try Self.arg(args, "limit_mb") ?? 0
     let budgetName: String? = try Self.arg(args, "budget")
     let budget = try budgetName.map { try committedBudget($0, root) } ?? 0
     guard let plan = kernel.devGate("dev_mem_plan", [
-      "requested": requested, "budget": budget, "program": (program as NSString).lastPathComponent.lowercased(),
+      "requested": requested, "budget": budget, "program": (realProgram as NSString).lastPathComponent.lowercased(),
     ]), let limitMB = plan["limit"] as? Int else {
       throw Failure(message: "The Alien kernel is unavailable, so nothing was run.")
     }
@@ -319,7 +345,7 @@ public final class ADEDevTools: @unchecked Sendable {
     var tail = ""
     for n in inputs {
       let argv = n.map { v in command.map { $0.replacingOccurrences(of: "{n}", with: String(v)) } } ?? Array(command)
-      let r = try runCapped([program] + argv.dropFirst(), limitMB: limitMB, root: root, timeout: max(1, end.timeIntervalSinceNow))
+      let r = try runCapped([program] + argv.dropFirst(), realProgram: realProgram, limitMB: limitMB, root: root, timeout: max(1, end.timeIntervalSinceNow))
       peaks.append(r.peak)
       var item: [String: Any] = ["peak_bytes": r.peak, "exit_code": Int(r.rc)]
       if let n { item["n"] = n }
@@ -336,7 +362,7 @@ public final class ADEDevTools: @unchecked Sendable {
     }
     var out: [String: Any] = [
       "ok": true, "limit_mb": limitMB, "limit_source": budget > 0 && limitMB == budget ? "committed budget" : "request",
-      "runs": runs, "scope": "one process; starting child processes is blocked",
+      "runs": runs, "scope": "one process; starting or becoming another program is blocked",
     ]
     if firstFailure == nil, sizes.count == 3 {
       guard let v = kernel.devGate("dev_growth_verdict", [
@@ -353,9 +379,9 @@ public final class ADEDevTools: @unchecked Sendable {
   }
 
   /// Every step replaces itself with the next, so the timer, the sandbox, the cap and the measurement
-  /// all apply to one process. The usage report is written outside the sandbox, where the program cannot
-  /// change it. The timer belongs to the OS and still ends the program if this app dies.
-  private func runCapped(_ argv: [String], limitMB: Int, root: String, timeout: Double) throws -> MemRun {
+  /// all apply to one process. The program may not become another one: that would drop the cap.
+  /// The usage report is outside the sandbox, and the program does not inherit the open file. The timer belongs to the OS and still ends the program if this app dies.
+  private func runCapped(_ argv: [String], realProgram: String, limitMB: Int, root: String, timeout: Double) throws -> MemRun {
     let tmp = try Self.tempDir(), private_ = try Self.tempDir()
     defer { for d in [tmp, private_] { try? FileManager.default.removeItem(atPath: d) } }
     let report = private_ + "/usage.txt"
@@ -364,26 +390,28 @@ public final class ADEDevTools: @unchecked Sendable {
       ".ssh", ".aws", ".gnupg", ".config", ".netrc", ".docker", ".kube", ".npmrc", ".git-credentials", ".claude", ".claude.json",
       ".zsh_history", ".bash_history", ".zsh_sessions", "Library/Keychains", "Library/Application Support", "Library/Cookies",
     ].map { "(subpath \(Self.sbpl("\(home)/\($0)")))" }
-    let profile = "(version 1)(allow default)(deny network*)(deny process-fork)(deny user-preference-write)(deny file-write*)"
+    let profile = "(version 1)(allow default)(deny network*)(deny process-fork)"
+      + "(deny process-exec*)(allow process-exec* (literal \"/usr/sbin/taskpolicy\") (literal \(Self.sbpl(realProgram))) (literal \(Self.sbpl(argv[0]))))"
+      + "(deny user-preference-write)(deny file-write*)"
       + "(allow file-write* (subpath \(Self.sbpl(root))) (subpath \(Self.sbpl(tmp))) (subpath \"/dev\"))"
       + "(deny file-write* (subpath \(Self.sbpl(root + "/.git"))) (literal \(Self.sbpl(root + "/" + Self.budgetFile))))"
       + "(deny file-read* \(hidden.joined(separator: " ")))"
     let r = DevProcess.run(
       "/usr/bin/time",
-      ["-l", "-o", report, "/usr/bin/perl", "-e", "alarm shift; exec @ARGV or exit 127", String(Int(timeout.rounded(.up)) + 2),
+      ["-l", "-o", report, "/usr/bin/perl", "-e", "use POSIX (); POSIX::close($_) for 3..1023; alarm shift; exec @ARGV or exit 127", String(Int(timeout.rounded(.up)) + 2),
        "/usr/bin/sandbox-exec", "-p", profile, "/usr/sbin/taskpolicy", "-m", String(limitMB)] + argv,
       cwd: root, timeout: timeout,
       env: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "TMPDIR": tmp, "LANG": "en_US.UTF-8"]
     )
     let usage = (try? String(contentsOfFile: report, encoding: .utf8)) ?? ""
-    let line = usage.split(separator: "\n").first { $0.contains("peak memory footprint") }
+    let line = usage.split(separator: "\n").last { $0.contains("peak memory footprint") }
     let peak = line.flatMap { Int($0.split(separator: " ").first ?? "") } ?? 0
     return MemRun(peak: peak, rc: r.rc, timedOut: r.timedOut, output: String(decoding: r.stdout.suffix(4096), as: UTF8.self) + r.stderr)
   }
 
   /// Finds the real program file. It must be a compiled binary: a script would run in an interpreter
   /// that this check did not look at, and a leading dash would be read as an option of the cap tool.
-  private static func resolveProgram(_ given: String, root: String) throws -> String {
+  private static func resolveProgram(_ given: String, root: String) throws -> (launch: String, real: String) {
     guard !given.isEmpty, !given.hasPrefix("-"), !given.contains("{n}") else {
       throw Failure(message: "'\(given)' is not a program name")
     }
@@ -397,9 +425,10 @@ public final class ADEDevTools: @unchecked Sendable {
     let magic = FileHandle(forReadingAtPath: path).flatMap { try? $0.read(upToCount: 4) } ?? Data()
     let machO: [[UInt8]] = [[0xCF, 0xFA, 0xED, 0xFE], [0xCE, 0xFA, 0xED, 0xFE], [0xCA, 0xFE, 0xBA, 0xBE], [0xCA, 0xFE, 0xBA, 0xBF]]
     guard machO.contains(Array(magic)) else {
-      throw Failure(message: "'\(given)' is a script, not a compiled program. Pass the interpreter and the script as an argument.")
+      throw Failure(message: "'\(given)' is a script, not a compiled program. Pass its interpreter as the program and the script as an argument.")
     }
-    return path
+    // Launch by the given path: some programs, such as Python in a virtual environment, look at it.
+    return (found, path)
   }
 
   /// Reads the budget from the last commit, so editing the file does not raise the limit.
@@ -470,7 +499,7 @@ public final class ADEDevTools: @unchecked Sendable {
 
   /// Reads an optional argument. A value of the wrong type is an error, never "not given".
   private static func arg<T>(_ args: [String: Any], _ key: String) throws -> T? {
-    guard let raw = args[key] else { return nil }
+    guard let raw = args[key], !(raw is NSNull) else { return nil }
     guard let v = raw as? T else { throw Failure(message: "\(key) has the wrong type") }
     return v
   }
@@ -572,7 +601,7 @@ public final class ADEDevTools: @unchecked Sendable {
     ],
     [
       "name": "ade_complexity",
-      "description": "Run after editing. Compares changed files with a commit and fails if a function went over 15 branches, loop depth 2 or 150 lines and got worse. Older debt passes. pass covers only what was measured: when complete is false, review files_not_judged yourself (Swift, Objective-C, Java and others are not measured).",
+      "description": "Run after editing. Compares changed files with a commit and fails if a function went over 15 branches, loop depth 2 or 150 lines and got worse. Older debt passes. pass covers only what was measured: when complete is false, review files_not_judged yourself (Swift, Objective-C, Java and others are not measured). Anonymous functions, such as callbacks, are never measured.",
       "inputSchema": [
         "type": "object",
         "properties": [
@@ -583,7 +612,7 @@ public final class ADEDevTools: @unchecked Sendable {
     ],
     [
       "name": "ade_mem_check",
-      "description": "Run a compiled program under a hard memory cap and report its peak footprint. No network and no child processes, so not for shells, scripts or build tools. Give sizes with {n} in command to check that memory does not grow with input.",
+      "description": "Run a compiled program under a hard memory cap and report its peak footprint. No network, and it cannot start or become another program, so not for shells, scripts, build tools or launchers such as /usr/bin/python3. Give sizes with {n} in command to check that memory does not grow with input.",
       "inputSchema": [
         "type": "object",
         "properties": [
@@ -637,6 +666,10 @@ enum DevProcess {
         return fstat(h.fileDescriptor, &st) == 0 && Int(st.st_size) > maxOutput
       }
       guard timedOut || tooMuch else { continue }
+      // The measured program can leave the group, so stop it by id too. It cannot have children.
+      var kids = [pid_t](repeating: 0, count: 64)
+      let n = proc_listchildpids(p.processIdentifier, &kids, Int32(kids.count * MemoryLayout<pid_t>.size))
+      for k in kids.prefix(max(0, min(kids.count, Int(n)))) where k > 0 { kill(k, SIGKILL) }
       // Foundation gives each child its own process group; stop the whole group.
       if getpgid(p.processIdentifier) == p.processIdentifier { kill(-p.processIdentifier, SIGKILL) } else { p.terminate() }
       done.wait()
