@@ -181,9 +181,21 @@ enum DevToolsSmoke {
     try? fm.createDirectory(atPath: root + "/tests", withIntermediateDirectories: true)
     write(root + "/tests/t.py", "def suite(x):\n\(py(20))\n")
     check("test code warns", "ade_complexity", [:]) { o, _ in passed(o) && totals(o) == [0, 1] }
+    if !commit() { failed += 1; print("[FAIL] dev-tools: could not commit") }
+    _ = sh("/usr/bin/git", ["mv", "tests/t.py", "t.py"])
+    check("leaving the test folder is judged", "ade_complexity", [:]) { o, _ in !passed(o) && totals(o) == [1, 0] }
+    try? fm.removeItem(atPath: root + "/t.py")
     try? fm.removeItem(atPath: root + "/tests")
+    try? (Data("# caf".utf8) + Data([0xE9, 10]) + Data("def odd(x):\n\(py(20))\n".utf8)).write(to: URL(fileURLWithPath: root + "/latin.py"))
+    check("a file that is not UTF-8 is named", "ade_complexity", [:]) { o, _ in
+      (o["complete"] as? Bool) == false && (o["files_not_judged"] as? [String]) == ["latin.py"]
+    }
+    try? fm.removeItem(atPath: root + "/latin.py")
+    write(root + "/UP.PY", "def loud(x):\n\(py(20))\n")
+    check("an uppercase extension is measured", "ade_complexity", [:]) { o, _ in !passed(o) && totals(o) == [1, 0] }
+    try? fm.removeItem(atPath: root + "/UP.PY")
     total += 1
-    let paths = ["a/tests/x.c": true, "a/foo_test.go": true, "test_x.py": true, "a.spec.ts": true, "src/latest.c": false, "contest/a.c": false, "attest.py": false]
+    let paths = ["a/tests/x.c": true, "a/foo_test.go": true, "test_x.py": true, "a.spec.ts": true, "src/latest.c": false, "contest/a.c": false, "attest.py": false, "spec/engine.py": false]
     if paths.contains(where: { ADEDevTools.isTest($0.key) != $0.value }) { failed += 1; print("[FAIL] dev-tools: test path names") }
 
     // Answers that do not fit must say so.
@@ -196,7 +208,14 @@ enum DevToolsSmoke {
     check("explore says when it is cut", "ade_codegraph", ["action": "explore", "query": "twin"]) { o, _ in
       (o["truncated"] as? Bool) == true && ((o["matches_total"] as? Int) ?? 0) >= 30
     }
+    for i in 30..<130 { write(root + "/many/m\(i).py", "def twin(x):\n    return x\n") }
+    check("definitions beyond the list are counted", "ade_codegraph", ["action": "callers", "query": "twin"]) { o, _ in
+      (o["truncated"] as? Bool) == true && (o["definitions_total"] as? Int) == 130
+    }
     try? fm.removeItem(atPath: root + "/many")
+    write(root + "/out.py", (0..<60).map { "def leaf\($0)(x):\n    return x\n" }.joined() + "def trunk(x):\n" + (0..<60).map { "    leaf\($0)(x)\n" }.joined() + "def top(x):\n    return trunk(x)\n")
+    check("many callees do not mark callers cut", "ade_codegraph", ["action": "callers", "query": "trunk"]) { o, _ in (o["truncated"] as? Bool) == false }
+    try? fm.removeItem(atPath: root + "/out.py")
     write(root + "/fan.py", "def hub(x):\n    return x\n" + (0..<60).map { "def spoke\($0)(x):\n    return hub(x)\n" }.joined())
     check("callers that do not fit are counted", "ade_codegraph", ["action": "callers", "query": "hub"]) { o, _ in
       (o["truncated"] as? Bool) == true && ((o["matches"] as? [[String: Any]])?.first?["callers_total"] as? Int ?? 0) >= 60

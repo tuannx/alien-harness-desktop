@@ -69,7 +69,7 @@ public final class ADEDevTools: @unchecked Sendable {
       let total = max(shown.count, (r["total_candidates"] as? Int) ?? 0)
       out["matches"] = shown
       out["matches_total"] = total
-      out["truncated"] = total > shown.count || shown.contains(where: Self.neighborsCut)
+      out["truncated"] = total > shown.count || shown.contains { Self.neighborsCut($0, ["callers", "callees"]) }
     case "callers":
       guard !query.isEmpty else { throw Failure(message: "Missing required argument: query") }
       let r = try execute("graph_explore", [
@@ -94,19 +94,20 @@ public final class ADEDevTools: @unchecked Sendable {
         ($0["name"] as? String) == query && !detailed.contains(($0["id"] as? Int) ?? -1)
       }
       let cutLookup = (named["truncated"] as? Bool) ?? false
+      out["definitions_total"] = max(exact.count + others.count, (named["matches"] as? Int) ?? 0)
       if !others.isEmpty {
         out["definitions_without_callers_shown"] = others.map { "\(($0["path"] as? String) ?? "?"):\(($0["line"] as? Int) ?? 0)" }
       }
-      out["truncated"] = !others.isEmpty || cutLookup || exact.contains(where: Self.neighborsCut)
+      out["truncated"] = !others.isEmpty || cutLookup || exact.contains { Self.neighborsCut($0, ["callers"]) }
     default:
       throw Failure(message: "Unknown action '\(action)'. Use explore, callers, or hotspots.")
     }
     return out
   }
 
-  /// True when a match has more callers or callees than its lists show.
-  private static func neighborsCut(_ m: [String: Any]) -> Bool {
-    ["callers", "callees"].contains { ((m["\($0)_total"] as? Int) ?? 0) > ((m[$0] as? [Any])?.count ?? 0) }
+  /// True when a match has more neighbors of the given kinds than its lists show.
+  private static func neighborsCut(_ m: [String: Any], _ kinds: [String]) -> Bool {
+    kinds.contains { ((m["\($0)_total"] as? Int) ?? 0) > ((m[$0] as? [Any])?.count ?? 0) }
   }
 
   /// Always reads the files as they are now, so an answer never describes code from before an edit.
@@ -150,9 +151,13 @@ public final class ADEDevTools: @unchecked Sendable {
     let new = try measure(tmp + "/head", files: changed.after, names: changed.names)
 
     // A function that left its old place may only have moved, so its old numbers still count.
+    // Numbers from test code do not count for product code, where the limits are strict.
+    func movedKey(_ key: String) -> String {
+      (Self.isTest(key.components(separatedBy: "::")[0]) ? "test:" : "") + Self.shortName(key)
+    }
     var moved: [String: [Metrics]] = [:]
     for (key, list) in old.functions where new.functions[key] == nil {
-      moved[Self.shortName(key), default: []] += list
+      moved[movedKey(key), default: []] += list
     }
     var checked = 0
     var hiddenLengths = 0
@@ -162,10 +167,10 @@ public final class ADEDevTools: @unchecked Sendable {
       // Overloads share a name: compare the busiest with the busiest, and so on.
       func busiestFirst(_ m: [Metrics]) -> [Metrics] { m.sorted { ($0.branches, $0.lines) > ($1.branches, $1.lines) } }
       var olds = busiestFirst(old.functions[key] ?? [])
-      if olds.isEmpty, let candidates = moved[Self.shortName(key)] {
+      if olds.isEmpty, let candidates = moved[movedKey(key)] {
         // Each old function explains one new one.
         olds = Array(busiestFirst(candidates).prefix(list.count))
-        moved[Self.shortName(key)] = Array(busiestFirst(candidates).dropFirst(list.count))
+        moved[movedKey(key)] = Array(busiestFirst(candidates).dropFirst(list.count))
       }
       for (i, f) in busiestFirst(list).enumerated() {
         // In a long file, the old length of a simple function can be unknown; do not call it new.
@@ -183,8 +188,11 @@ public final class ADEDevTools: @unchecked Sendable {
         }
       }
     }
-    let notJudged = changed.after.filter { new.filesPartial.contains($0) }
-    let unread = changed.after.filter { !new.filesMeasured.contains($0) && !new.filesPartial.contains($0) }
+    // The graph skips files that are not UTF-8 without a word. A file that had functions before is not "without functions".
+    func hadFunctions(_ f: String) -> Bool { old.filesMeasured.contains(f) || old.filesPartial.contains(f) }
+    let missed = changed.after.filter { !new.filesMeasured.contains($0) }
+    let notJudged = missed.filter { new.filesPartial.contains($0) || changed.notText.contains($0) || hadFunctions($0) }
+    let unread = Array(Set(missed).subtracting(notJudged)).sorted()
     let lengthUnknown = new.lengthUnknown + hiddenLengths
     var out: [String: Any] = [
       "ok": true,
@@ -213,13 +221,14 @@ public final class ADEDevTools: @unchecked Sendable {
   private static func unreadNote(_ files: [String]) -> String {
     let counts = Dictionary(grouping: files) { ($0 as NSString).pathExtension.lowercased() }.mapValues(\.count)
     let parts = counts.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map { "\($0.value) .\($0.key)" }
-    return "Not measured, review them yourself: \(parts.joined(separator: ", ")) (language not supported, or no named functions found)"
+    let names = files.prefix(10).joined(separator: ", ") + (files.count > 10 ? " and \(files.count - 10) more" : "")
+    return "Not measured, review them yourself: \(parts.joined(separator: ", ")): \(names) (language not supported, or no named functions found)"
   }
 
   /// Test code by folder or file name.
   static func isTest(_ path: String) -> Bool {
     let parts = path.lowercased().split(separator: "/").map(String.init)
-    if parts.dropLast().contains(where: { ["test", "tests", "__tests__", "spec", "specs"].contains($0) }) { return true }
+    if parts.dropLast().contains(where: { ["test", "tests", "__tests__"].contains($0) }) { return true }
     let stem = ((parts.last ?? "") as NSString).deletingPathExtension
     return stem.hasPrefix("test_") || ["_test", "_tests", ".test", ".spec"].contains { stem.hasSuffix($0) }
   }
@@ -285,7 +294,7 @@ public final class ADEDevTools: @unchecked Sendable {
   /// `git diff` and `git archive` would apply filters and attributes, which a repository can use to run commands.
   /// Copies get generated names: a path stored in git may contain `..` and point anywhere.
   private func copyChanged(commit: String, root: String, to tmp: String) throws
-    -> (before: [String], after: [String], names: [String: String], thirdParty: Int)
+    -> (before: [String], after: [String], names: [String: String], notText: Set<String>, thirdParty: Int)
   {
     let fm = FileManager.default
     func isCode(_ p: String) -> Bool { Self.codeExtensions.contains((p as NSString).pathExtension.lowercased()) }
@@ -318,11 +327,11 @@ public final class ADEDevTools: @unchecked Sendable {
     var names: [String: String] = [:]
     for tree in ["base", "head"] { try fm.createDirectory(atPath: "\(tmp)/\(tree)", withIntermediateDirectories: false) }
     func put(_ data: Data, _ tree: String, _ path: String) throws {
-      let name = names[path] ?? String(format: "f%07d.", names.count) + (path as NSString).pathExtension
+      let name = names[path] ?? String(format: "f%07d.", names.count) + (path as NSString).pathExtension.lowercased()
       names[path] = name
       try data.write(to: URL(fileURLWithPath: "\(tmp)/\(tree)/\(name)"))
     }
-    var before: [String] = [], after: [String] = [], same = Set<String>()
+    var before: [String] = [], after: [String] = [], same = Set<String>(), notText = Set<String>()
     var at = raw.startIndex
     for (path, oid) in blobs {
       guard let nl = raw[at...].firstIndex(of: 10) else { throw Failure(message: "git returned incomplete data") }
@@ -340,10 +349,12 @@ public final class ADEDevTools: @unchecked Sendable {
     }
     for path in head.subtracting(same).sorted() {
       if Self.isThirdParty(path) { third.insert(path); continue }
-      try put(try Data(contentsOf: URL(fileURLWithPath: root + "/" + path)), "head", path)
+      let data = try Data(contentsOf: URL(fileURLWithPath: root + "/" + path))
+      if String(data: data, encoding: .utf8) == nil { notText.insert(path) }
+      try put(data, "head", path)
       after.append(path)
     }
-    return (before, after, names, third.count)
+    return (before, after, names, notText, third.count)
   }
 
   // MARK: - Memory
@@ -430,10 +441,14 @@ public final class ADEDevTools: @unchecked Sendable {
     if (firstFailure?["rule"] as? String) == "mem-command-failed" {
       out["hint"] = "This may come from the check, not the program: it blocks network (also localhost), child processes, and writes outside the repository and TMPDIR. If the program needs one of these, measure a part that does not."
     }
-    let left = try untracked().subtracting(filesBefore).sorted()
-    if !left.isEmpty {
-      out["new_files_total"] = left.count
-      out["new_files"] = left.prefix(20).map(String.init)
+    if let after = try? untracked() {
+      let left = after.subtracting(filesBefore).sorted()
+      if !left.isEmpty {
+        out["new_files_total"] = left.count
+        out["new_files"] = left.prefix(20).map(String.init)
+      }
+    } else {
+      out["new_files_unknown"] = true
     }
     return out
   }
@@ -672,7 +687,7 @@ public final class ADEDevTools: @unchecked Sendable {
     ],
     [
       "name": "ade_mem_check",
-      "description": "Run a compiled program under a hard memory cap and report its peak footprint. No network, and it cannot start or become another program, so not for shells, scripts, build tools or launchers such as /usr/bin/python3. Give sizes with {n} in command to check that memory does not grow with input. The program runs in the real repository; new_files lists what it left there, except ignored files.",
+      "description": "Run a compiled program under a hard memory cap and report its peak footprint. No network, and it cannot start or become another program, so not for shells, scripts, build tools or launchers such as /usr/bin/python3. Give sizes with {n} in command to check that memory does not grow with input. The program runs in the real repository; new_files lists new untracked files, not ignored ones and not changes to tracked files.",
       "inputSchema": [
         "type": "object",
         "properties": [
