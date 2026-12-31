@@ -103,6 +103,16 @@ public struct ADELaneStatus: Identifiable, Sendable {
   public let model: String
 }
 
+public struct ADETraceEvent: Identifiable, Sendable {
+  public let id = UUID()
+  public let lane: String // "Input", "Model", "Tools"
+  public let badge: String // "USER", "SYSTEM", "THINK", "ASST", "TOOL"
+  public let label: String
+  public let detail: String
+  public let turnIndex: Int
+  public let timestamp: Date
+}
+
 public enum ADESecretMasker {
   private static let prefixes = ["sk-", "ghp_", "AIza", "AKIA"]
 
@@ -267,6 +277,13 @@ public final class HarnessRpcClient {
   ]
   public var goal: ADEGoalProgress = ADEGoalProgress()
   public var pendingApproval: ADEActionCard? = nil
+  public var traceEvents: [ADETraceEvent] = []
+  public var traceSearch: String = ""
+  public var turnCount: Int = 0
+  public var reviewDiffText: String = ""
+  public var reviewFilesCount: Int = 0
+  public var reviewAddedLines: Int = 0
+  public var reviewRemovedLines: Int = 0
 
   private var process: Process?
   private var stdinHandle: FileHandle?
@@ -642,6 +659,8 @@ public final class HarnessRpcClient {
     guard !trimmed.isEmpty else { return }
     let masked = agulKernel.maskSecrets(trimmed)
     messages.append(ADEChatMessage(role: "user", content: masked))
+    turnCount += 1
+    appendTrace(lane: "Input", badge: "USER", label: "prompt", detail: String(masked.prefix(120)))
     expectingNewAssistantBubble = true
 
     let nextRound = (goal.status == "running") ? min(goal.maxRounds, goal.round + 1) : 1
@@ -727,6 +746,47 @@ public final class HarnessRpcClient {
     toolLog.append("[card] \(id) -> \(actionCards[idx].status)")
   }
 
+  public func appendTrace(lane: String, badge: String, label: String, detail: String) {
+    traceEvents.append(ADETraceEvent(
+      lane: lane,
+      badge: badge,
+      label: label,
+      detail: ADESecretMasker.mask(detail),
+      turnIndex: max(1, turnCount),
+      timestamp: Date()
+    ))
+    if traceEvents.count > 200 {
+      traceEvents.removeFirst(traceEvents.count - 200)
+    }
+  }
+
+  public func refreshWorkspaceDiff() {
+    let ws = self.workspacePath
+    Task.detached(priority: .utility) { [weak self] in
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+      proc.arguments = ["-C", ws, "diff", "--no-color"]
+      let outPipe = Pipe()
+      proc.standardOutput = outPipe
+      proc.standardError = Pipe()
+      var rawDiff = ""
+      if (try? proc.run()) != nil {
+        let data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+        proc.waitUntilExit()
+        rawDiff = String(decoding: data, as: UTF8.self)
+      }
+      let safeDiff = ADESecretMasker.mask(String(rawDiff.prefix(24_000)))
+      await MainActor.run {
+        guard let self = self else { return }
+        let stats = self.agulKernel.diffStats(diffText: safeDiff)
+        self.reviewDiffText = safeDiff
+        self.reviewFilesCount = stats.files
+        self.reviewAddedLines = stats.added
+        self.reviewRemovedLines = stats.removed
+      }
+    }
+  }
+
   public func ingestStdout(_ chunk: String) {
     stdoutBuffer.append(chunk)
     while let nl = stdoutBuffer.firstIndex(of: "\n") {
@@ -778,6 +838,8 @@ public final class HarnessRpcClient {
           goal.checksPassed = min(goal.checksRequired, goal.checksPassed + 1)
           goal.spentMicroUsd = Int((totalCostUsd * 1_000_000.0).rounded())
         }
+        appendTrace(lane: "Model", badge: "ASST", label: "turn_end", detail: "in=\(inTok) out=\(outTok) cache=\(turnCache)%")
+        refreshWorkspaceDiff()
       } else if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
         messages[lastIdx].isStreaming = false
       }
@@ -817,6 +879,7 @@ public final class HarnessRpcClient {
            let s = String(data: d, encoding: .utf8) {
           argsSummary = ADESecretMasker.mask(s.count > 140 ? String(s.prefix(140)) + "..." : s)
         }
+        appendTrace(lane: "Tools", badge: "TOOL", label: tn, detail: argsSummary)
         let step = ADEToolCallStep(id: cid, name: tn, argsSummary: argsSummary, status: "running", output: "")
         if !expectingNewAssistantBubble && messages.last?.role == "assistant" {
           messages[messages.count - 1].toolCalls.append(step)

@@ -1915,6 +1915,8 @@ public struct ADEDesktopView: View {
   private var rightDockSidebar: some View {
     let tabs = [
       ("Files", "Files", "folder"),
+      ("Review", "Diff", "square.split.2x1"),
+      ("Trace", "Trace", "waveform.path.ecg"),
       ("Terminal", "Term", "terminal"),
       ("CodeGraph", "Graph", "point.3.connected.trianglepath.dotted"),
       ("Goal", "Goal", "flag.checkered"),
@@ -2023,6 +2025,81 @@ public struct ADEDesktopView: View {
             Text("Status: \(client.goal.status) · Spent: \(String(format: "$%.4f", Double(client.goal.spentMicroUsd) / 1_000_000.0))")
               .font(.caption2)
               .foregroundStyle(.secondary)
+          case "Review":
+            HStack {
+              Text("Review · \(client.reviewFilesCount) files")
+                .font(.caption.weight(.semibold))
+              Spacer()
+              Text("+\(client.reviewAddedLines)")
+                .font(.system(.caption2, design: .monospaced).bold())
+                .foregroundStyle(.green)
+              Text("−\(client.reviewRemovedLines)")
+                .font(.system(.caption2, design: .monospaced).bold())
+                .foregroundStyle(.red)
+              Button("Refresh") {
+                client.refreshWorkspaceDiff()
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+            }
+            if client.reviewDiffText.isEmpty {
+              Text("No uncommitted git changes in workspace.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            } else {
+              VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(client.reviewDiffText.split(separator: "\n", omittingEmptySubsequences: false).prefix(180).enumerated()), id: \.offset) { _, line in
+                  let s = String(line)
+                  Text(s)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(
+                      s.hasPrefix("+") && !s.hasPrefix("+++") ? Color.green.opacity(0.9)
+                      : (s.hasPrefix("-") && !s.hasPrefix("---") ? Color.red.opacity(0.9)
+                      : (s.hasPrefix("diff --git") || s.hasPrefix("@@") ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary))
+                    )
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+              }
+            }
+          case "Trace":
+            let q = client.traceSearch.lowercased()
+            let events = client.traceEvents.filter { q.isEmpty || $0.label.lowercased().contains(q) || $0.detail.lowercased().contains(q) }
+            HStack(spacing: 8) {
+              Text("Turns: \(client.turnCount)").font(.system(.caption2, design: .monospaced))
+              Text("Calls: \(events.count)").font(.system(.caption2, design: .monospaced))
+              Spacer()
+            }
+            .foregroundStyle(.secondary)
+            TextField("Filter trace events...", text: $client.traceSearch)
+              .textFieldStyle(.roundedBorder)
+              .controlSize(.mini)
+            ForEach(["Input", "Model", "Tools"], id: \.self) { laneName in
+              let laneItems = events.filter { $0.lane == laneName }
+              if !laneItems.isEmpty {
+                Text(laneName.uppercased())
+                  .font(.system(size: 9.5, weight: .bold))
+                  .foregroundStyle(.tertiary)
+                  .padding(.top, 4)
+                ForEach(laneItems.suffix(20)) { ev in
+                  HStack(alignment: .top, spacing: 6) {
+                    Text(ev.badge)
+                      .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                      .padding(.horizontal, 4)
+                      .padding(.vertical, 1)
+                      .background(ev.lane == "Tools" ? Color.orange.opacity(0.20) : (ev.lane == "Model" ? Color.blue.opacity(0.20) : Color.white.opacity(0.10)))
+                      .clipShape(RoundedRectangle(cornerRadius: 3))
+                    VStack(alignment: .leading, spacing: 1) {
+                      Text("T\(ev.turnIndex) · \(ev.label)").font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                      if !ev.detail.isEmpty {
+                        Text(ev.detail).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                      }
+                    }
+                    Spacer()
+                  }
+                }
+              }
+            }
           case "Team":
             ForEach(client.lanes) { lane in
               HStack {
@@ -2460,7 +2537,7 @@ public struct ADEDesktopView: View {
           }
           Text("HTTP: http://127.0.0.1:\(protocols.mcpPort)/mcp").font(.system(.caption, design: .monospaced))
           Text("Stdio: --mcp --workspace <dir>").font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-          Text("15 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
+          Text("17 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }

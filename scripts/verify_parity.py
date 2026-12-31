@@ -42,6 +42,7 @@ PLUGINS = [
     "protocol_gateway",
     "grailguard",
     "automation_scheduler",
+    "trajectory_review",
 ]
 
 AGUL_MODS = [

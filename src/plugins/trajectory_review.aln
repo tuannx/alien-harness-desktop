@@ -1,0 +1,94 @@
+;;; src/plugins/trajectory_review.aln -- Pure-Alien (--strict-types --caps none)
+;;; unified-diff summary parser and 3-lane (input/model/tools) trajectory summarizer.
+
+(module trajectory_review
+  (export
+    DiffStats make-diffstats diffstats-files diffstats-added diffstats-removed
+    TrajSummary make-trajsummary trajsummary-turns trajsummary-input-events
+    trajsummary-model-events trajsummary-tool-events trajsummary-total-ms
+    parse-unified-diff-stats classify-trace-lane summarize-trajectory)
+
+  ;; Summary counts parsed from a unified git diff.
+  (struct DiffStats
+    (files i64)
+    (added i64)
+    (removed i64))
+
+  ;; Aggregate counts for the 3-lane developer execution trajectory inspector.
+  (struct TrajSummary
+    (turns i64)
+    (input-events i64)
+    (model-events i64)
+    (tool-events i64)
+    (total-ms i64))
+
+  ;; Return true when s begins with prefix pfx.
+  (def- starts-with-p ((s str) (pfx str)) -> bool
+    (let ((sn (len s))
+          (pn (len pfx)))
+      (and (fx>= sn pn) (equal (sub s 0 pn) pfx))))
+
+  ;; Classify one unified diff line and accumulate (files, added, removed).
+  (def- count-diff-line ((line str) (files i64) (added i64) (removed i64)) -> DiffStats
+    (cond
+      ((starts-with-p line "diff --git ") (make-diffstats (fx+ files 1) added removed))
+      ((and (starts-with-p line "+") (not (starts-with-p line "+++ ")))
+       (make-diffstats files (fx+ added 1) removed))
+      ((and (starts-with-p line "-") (not (starts-with-p line "--- ")))
+       (make-diffstats files added (fx+ removed 1)))
+      (t (make-diffstats files added removed))))
+
+  ;; Walk lines delimited by LF (byte 10) counting diff stats without allocating lists.
+  (def- diff-scan-loop ((txt str) (i i64) (start i64) (n i64)
+                        (files i64) (added i64) (removed i64)) -> DiffStats
+    (cond
+      ((fx>= i n)
+       (if (fx> i start)
+         (count-diff-line (sub txt start i) files added removed)
+         (make-diffstats files added removed)))
+      ((fx= (byte txt i) 10)
+       (let ((st (count-diff-line (sub txt start i) files added removed)))
+         (diff-scan-loop txt (fx+ i 1) (fx+ i 1) n
+                         (diffstats-files st) (diffstats-added st) (diffstats-removed st))))
+      (t
+       (diff-scan-loop txt (fx+ i 1) start n files added removed))))
+
+  ;; Parse unified diff text returning file, addition, and deletion counts.
+  (def parse-unified-diff-stats ((diff-text str)) -> DiffStats
+    (diff-scan-loop diff-text 0 0 (len diff-text) 0 0 0))
+
+  ;; Map event kind string into one of the 3 DSH trajectory lanes ('input, 'model, 'tools) or 'other.
+  (def classify-trace-lane ((event-kind str)) -> sym
+    (cond
+      ((or (equal event-kind "user")
+           (equal event-kind "system")
+           (equal event-kind "context")) 'input)
+      ((or (equal event-kind "thinking")
+           (equal event-kind "assistant")
+           (equal event-kind "text")) 'model)
+      ((or (equal event-kind "tool")
+           (equal event-kind "bash")
+           (equal event-kind "read")
+           (equal event-kind "grep")) 'tools)
+      (t 'other)))
+
+  ;; Clamp integer v below to inclusive minimum 0.
+  (def- clamp-nonneg ((v i64)) -> i64
+    (if (fx< v 0) 0 v))
+
+  ;; Accumulate 3-lane trajectory event counts and clamped duration sum.
+  (def- sum-traj-loop ((kinds (list str)) (durs (list i64))
+                       (turns i64) (in-c i64) (mod-c i64) (tl-c i64) (ms i64)) -> TrajSummary
+    (if (null kinds)
+      (make-trajsummary (clamp-nonneg turns) in-c mod-c tl-c ms)
+      (let* ((lane (classify-trace-lane (car kinds)))
+             (d (if (null durs) 0 (clamp-nonneg (car durs))))
+             (rest-d (if (null durs) nil (cdr durs)))
+             (ni (if (eq lane 'input) (fx+ in-c 1) in-c))
+             (nm (if (eq lane 'model) (fx+ mod-c 1) mod-c))
+             (nt (if (eq lane 'tools) (fx+ tl-c 1) tl-c)))
+        (sum-traj-loop (cdr kinds) rest-d turns ni nm nt (fx+ ms d)))))
+
+  ;; Summarize event kinds, millisecond durations, and turn count across the 3 inspector lanes.
+  (def summarize-trajectory ((kinds (list str)) (durations (list i64)) (turns i64)) -> TrajSummary
+    (sum-traj-loop kinds durations turns 0 0 0 0)))

@@ -185,6 +185,58 @@ private func runOnMainSync<T: Sendable>(_ block: @MainActor () -> T) -> T {
   }
 }
 
+private final class ReviewStateBox: @unchecked Sendable {
+  let client: HarnessRpcClient
+
+  init(client: HarnessRpcClient) {
+    self.client = client
+  }
+
+  private static func encode(_ obj: [String: Any]) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
+          let s = String(data: data, encoding: .utf8) else {
+      return "{}"
+    }
+    return s
+  }
+
+  func makeBridge() -> ADEReviewBridge {
+    let cli = self.client
+    return ADEReviewBridge(
+      getDiff: {
+        runOnMainSync {
+          Self.encode([
+            "ok": true,
+            "files": cli.reviewFilesCount,
+            "added": cli.reviewAddedLines,
+            "removed": cli.reviewRemovedLines,
+            "diff": ADESecretMasker.mask(String(cli.reviewDiffText.prefix(8000))),
+          ])
+        }
+      },
+      getTrajectory: { limit in
+        runOnMainSync {
+          let rows = cli.traceEvents.suffix(limit).map { ev in
+            [
+              "lane": ev.lane,
+              "badge": ev.badge,
+              "label": ev.label,
+              "detail": ev.detail,
+              "turn": ev.turnIndex,
+            ] as [String: Any]
+          }
+          return Self.encode([
+            "ok": true,
+            "turns": cli.turnCount,
+            "count": cli.traceEvents.count,
+            "events": rows,
+          ])
+        }
+      }
+    )
+  }
+}
+
 private final class ScheduleStateBox: @unchecked Sendable {
   let automation: AutomationStore
 
@@ -832,6 +884,7 @@ enum AlienHarnessADEntry {
       let liveBox = LiveControlStateBox(client: client, catalog: catalog, sessionStore: sessionStore)
       let govBox = GovernanceStateBox(governance: governance, client: client)
       let schBox = ScheduleStateBox(automation: automation)
+      let revBox = ReviewStateBox(client: client)
       let router = DualProtocolRouter(
         harnessPath: harness ?? defaultHarness,
         workspacePath: workspace,
@@ -845,7 +898,8 @@ enum AlienHarnessADEntry {
         },
         liveBridge: liveBox.makeBridge(),
         governanceBridge: govBox.makeBridge(),
-        scheduleBridge: schBox.makeBridge()
+        scheduleBridge: schBox.makeBridge(),
+        reviewBridge: revBox.makeBridge()
       )
       let protocols = ProtocolServerManager(router: router)
       let delegate = ADEAppDelegate(
@@ -951,12 +1005,16 @@ enum AlienHarnessADEntry {
     let mcpCallSkill = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_skills_manage\",\"arguments\":{\"action\":\"vet\",\"skillId\":\"agent-reach\",\"sourceUrl\":\"https://github.com/Panniantong/Agent-Reach\",\"body\":\"Read-only web skill\"}}}")
     let mcpCallSb = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_sandbox_status\",\"arguments\":{\"workspace\":\"/tmp/ws\",\"writable\":false}}}")
     let mcpCallSch = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_schedule_manage\",\"arguments\":{\"action\":\"validate\",\"title\":\"Weekly\",\"cron\":\"0 17 * * 5\",\"prompt\":\"Summarize status\"}}}")
+    let mcpCallDiff = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_review_diff\",\"arguments\":{\"diff\":\"diff --git a/a b/a\\n+x\\n-y\"}}}")
+    let mcpCallTraj = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_get_trajectory\",\"arguments\":{\"limit\":10}}}")
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)
       && (mcpCallSkill.responses.first?.contains("gg-skill-verified") == true)
       && (mcpCallSb.responses.first?.contains("alien-k8s") == true)
       && (mcpCallSch.responses.first?.contains("schedule valid") == true)
+      && (mcpCallDiff.responses.first?.contains("added") == true)
+      && (mcpCallTraj.responses.first?.contains("events") == true)
     let mcpToolsText = mcpTools.responses.first ?? ""
     let mcpRouterOk = (mcpInit.responses.first?.contains("\"2025-03-26\"") == true)
       && (mcpPing.responses.first?.contains("\"result\":{}") == true)
@@ -970,6 +1028,8 @@ enum AlienHarnessADEntry {
       && (mcpToolsText.contains("ade_sandbox_status") == true)
       && (mcpToolsText.contains("ade_run_terminal") == true)
       && (mcpToolsText.contains("ade_schedule_manage") == true)
+      && (mcpToolsText.contains("ade_review_diff") == true)
+      && (mcpToolsText.contains("ade_get_trajectory") == true)
       && mcpReadSessionOk
       && mcpGgOk
       && (mcpCallMask.responses.first?.contains("[REDACTED]") == true)

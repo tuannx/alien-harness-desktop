@@ -1,0 +1,69 @@
+;;; tests/pit_trajectory_review_test.aln -- Mutation-hardened Pure-Alien tests
+;;; for trajectory_review.aln covering unified diff parsing and 3-lane trace summaries.
+
+(import trajectory_review :as tr)
+
+;; Assert condition holds, printing failure label otherwise.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Test parse-unified-diff-stats across headers, +++, ---, additions, deletions, and trailing line.
+(def- test-diff-stats () -> bool !io
+  (let* ((sample (cat "diff --git a/foo.txt b/foo.txt\n"
+                      "--- a/foo.txt\n"
+                      "+++ b/foo.txt\n"
+                      "+line1\n"
+                      "+line2\n"
+                      "-old1\n"
+                      "ctx\n"
+                      "diff --git a/bar.txt b/bar.txt\n"
+                      "+final"))
+         (st (tr/parse-unified-diff-stats sample))
+         (st-empty (tr/parse-unified-diff-stats ""))
+         (st-nl (tr/parse-unified-diff-stats "+a\n"))
+         (st-hdr-only (tr/parse-unified-diff-stats "+++ \n--- \n"))
+         (st-plus-short (tr/parse-unified-diff-stats "+++\n---")))
+    (and (assert-true (fx= (tr/diffstats-files st) 2) "diff-files-2")
+         (assert-true (fx= (tr/diffstats-added st) 3) "diff-added-3")
+         (assert-true (fx= (tr/diffstats-removed st) 1) "diff-removed-1")
+         (assert-true (fx= (tr/diffstats-files st-empty) 0) "diff-empty-f")
+         (assert-true (fx= (tr/diffstats-added st-empty) 0) "diff-empty-a")
+         (assert-true (fx= (tr/diffstats-removed st-empty) 0) "diff-empty-r")
+         (assert-true (fx= (tr/diffstats-added st-nl) 1) "diff-nl-a")
+         (assert-true (fx= (tr/diffstats-added st-hdr-only) 0) "diff-hdr-a")
+         (assert-true (fx= (tr/diffstats-removed st-hdr-only) 0) "diff-hdr-r")
+         (assert-true (fx= (tr/diffstats-added st-plus-short) 1) "diff-short-plus")
+         (assert-true (fx= (tr/diffstats-removed st-plus-short) 1) "diff-short-minus"))))
+
+;; Test classify-trace-lane across all 3 lanes and unknown fallback.
+(def- test-lanes () -> bool !io
+  (and (assert-true (eq (tr/classify-trace-lane "user") 'input) "lane-user")
+       (assert-true (eq (tr/classify-trace-lane "system") 'input) "lane-sys")
+       (assert-true (eq (tr/classify-trace-lane "context") 'input) "lane-ctx")
+       (assert-true (eq (tr/classify-trace-lane "thinking") 'model) "lane-think")
+       (assert-true (eq (tr/classify-trace-lane "assistant") 'model) "lane-asst")
+       (assert-true (eq (tr/classify-trace-lane "text") 'model) "lane-text")
+       (assert-true (eq (tr/classify-trace-lane "tool") 'tools) "lane-tool")
+       (assert-true (eq (tr/classify-trace-lane "bash") 'tools) "lane-bash")
+       (assert-true (eq (tr/classify-trace-lane "read") 'tools) "lane-read")
+       (assert-true (eq (tr/classify-trace-lane "grep") 'tools) "lane-grep")
+       (assert-true (eq (tr/classify-trace-lane "unknown") 'other) "lane-other")))
+
+;; Test summarize-trajectory counts, negative clamping, and mismatched duration lists.
+(def- test-summary () -> bool !io
+  (let* ((s1 (tr/summarize-trajectory (list "user" "thinking" "bash" "read" "assistant" "x")
+                                      (list 10 200 -5 40) 2))
+         (s2 (tr/summarize-trajectory nil nil -3)))
+    (and (assert-true (fx= (tr/trajsummary-turns s1) 2) "sum-turns")
+         (assert-true (fx= (tr/trajsummary-input-events s1) 1) "sum-in")
+         (assert-true (fx= (tr/trajsummary-model-events s1) 2) "sum-mod")
+         (assert-true (fx= (tr/trajsummary-tool-events s1) 2) "sum-tl")
+         (assert-true (fx= (tr/trajsummary-total-ms s1) 250) "sum-ms")
+         (assert-true (fx= (tr/trajsummary-turns s2) 0) "sum-neg-turns")
+         (assert-true (fx= (tr/trajsummary-total-ms s2) 0) "sum-empty-ms"))))
+
+;; Entrypoint executing all trajectory_review assertions.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-diff-stats) (test-lanes) (test-summary))
+    (progn (print "[PASS] pit_trajectory_review_test: all assertions passed") 0)
+    (progn (print "[FAIL] pit_trajectory_review_test") 1)))

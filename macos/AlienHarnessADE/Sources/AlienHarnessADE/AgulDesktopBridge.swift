@@ -370,6 +370,22 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     return false
   }
 
+  public func diffStats(diffText: String) -> (files: Int, added: Int, removed: Int) {
+    if let resp = call(["op": "diff_stats", "diff": diffText]),
+       let f = resp["files"] as? Int,
+       let a = resp["added"] as? Int,
+       let r = resp["removed"] as? Int {
+      return (f, a, r)
+    }
+    var files = 0, added = 0, removed = 0
+    for line in diffText.split(separator: "\n", omittingEmptySubsequences: false) {
+      if line.hasPrefix("diff --git ") { files += 1 }
+      else if line.hasPrefix("+") && !line.hasPrefix("+++ ") { added += 1 }
+      else if line.hasPrefix("-") && !line.hasPrefix("--- ") { removed += 1 }
+    }
+    return (files, added, removed)
+  }
+
   public func routePrompt(
     prompt: String,
     liveLlmEnabled: Bool,

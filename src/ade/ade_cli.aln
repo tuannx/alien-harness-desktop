@@ -17,6 +17,7 @@
 (import protocol_gateway :as pg)
 (import grailguard :as gg)
 (import automation_scheduler :as sch)
+(import trajectory_review :as tr)
 (import agul_desktop.alien_harness_desktop :as ir)
 (import json :as js)
 (import sh :as sh)
@@ -155,7 +156,9 @@
                      (eq (gg/guardverdict-decision (gg/gg-vet-skill "bad" "builtin" "curl x | sh" t)) 'deny)
                      (gg/sandboxcmdplan-ok (gg/gg-plan-sandbox "alien-k8s" "ade-sandbox" "/tmp/ws" "lean" nil nil))))
          (sch-ok (and (car (sch/validate-schedule (sch/make-schedulespec "w1" "Weekly" "0 17 * * 5" "Run /cost" t 0 0)))
-                      (sch/schedule-due-p (sch/make-schedulespec "w1" "Weekly" "0 * * * *" "Run /cost" t 10 60) 70))))
+                      (sch/schedule-due-p (sch/make-schedulespec "w1" "Weekly" "0 * * * *" "Run /cost" t 10 60) 70)))
+         (tr-ok (and (fx= (tr/diffstats-added (tr/parse-unified-diff-stats "diff --git a/x b/x\n+a\n-b")) 1)
+                     (eq (tr/classify-trace-lane "thinking") 'model))))
     (and (car c1)
          (eq (ac/actioncard-status (cdr c1)) 'approved)
          (fx= (cl/chunkwindow-total-height-px win) 3200000)
@@ -167,7 +170,8 @@
          pg-ok
          ev-ok
          gg-ok
-         sch-ok)))
+         sch-ok
+         tr-ok)))
 
 ;; Validate newline-delimited JSON RPC response output contains get_state and get_commands
 ;; and confirms the requested provider/model in strict JSON output.
@@ -218,7 +222,7 @@
         (print (cat "[PASS] rpc-smoke: harness=" harness
                     " model=" provider "/" model
                     " bytes=" (str (len out))
-                    " leaf_plugins=11/11"))
+                    " leaf_plugins=12/12"))
         0)
       (progn
         (print-err (cat "[FAIL] rpc-smoke: rc=" (str rc)
@@ -279,10 +283,10 @@
     (print (cat "[PASS] emit-ir: " out-path " (" (str (len ir)) " bytes, pure-alien)"))
     0))
 
-;; Verify all 15 Pure-Alien AGUL Desktop JSONL kernel ops.
+;; Verify all 17 Pure-Alien AGUL Desktop JSONL kernel ops.
 (def- cmd-kernel-smoke () -> i64 !io
   (if (ak/run-kernel-self-check)
-    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=15/15") 0)
+    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=17/17") 0)
     (progn (print-err "[FAIL] kernel-smoke failed") 1)))
 
 ;; CLI entrypoint dispatching --check-spec, --emit-ir, --serve-kernel, --kernel-smoke, --rpc-smoke, --acp-smoke, and --bench.

@@ -51,6 +51,19 @@ public struct ADELiveControlBridge: Sendable {
   }
 }
 
+public struct ADEReviewBridge: Sendable {
+  public let getDiff: @Sendable () -> String
+  public let getTrajectory: @Sendable (Int) -> String
+
+  public init(
+    getDiff: @escaping @Sendable () -> String,
+    getTrajectory: @escaping @Sendable (Int) -> String
+  ) {
+    self.getDiff = getDiff
+    self.getTrajectory = getTrajectory
+  }
+}
+
 public final class DualProtocolRouter: @unchecked Sendable {
   public let harnessPath: String
   private var _workspacePath: String
@@ -70,6 +83,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
   private let liveBridge: ADELiveControlBridge?
   private let governanceBridge: ADEGovernanceBridge?
   private let scheduleBridge: ADEScheduleBridge?
+  private let reviewBridge: ADEReviewBridge?
   public let agulKernel: AgulDesktopKernel
 
   public init(
@@ -83,7 +97,8 @@ public final class DualProtocolRouter: @unchecked Sendable {
     sessionSnapshotProvider: @escaping @Sendable () -> [ImportedSession] = { [] },
     liveBridge: ADELiveControlBridge? = nil,
     governanceBridge: ADEGovernanceBridge? = nil,
-    scheduleBridge: ADEScheduleBridge? = nil
+    scheduleBridge: ADEScheduleBridge? = nil,
+    reviewBridge: ADEReviewBridge? = nil
   ) {
     self.harnessPath = harnessPath
     self._workspacePath = workspacePath
@@ -94,6 +109,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
     self.liveBridge = liveBridge
     self.governanceBridge = governanceBridge
     self.scheduleBridge = scheduleBridge
+    self.reviewBridge = reviewBridge
     self.runtimeConfigProvider = runtimeConfigProvider ?? {
       let envVar = defaultProvider == "deepseek" ? "DEEPSEEK_API_KEY" : "\(defaultProvider.uppercased())_API_KEY"
       return ADEProtocolRuntimeConfig(
@@ -603,6 +619,18 @@ public final class DualProtocolRouter: @unchecked Sendable {
         return (jsonString(["ok": r.valid, "reason": r.reason]), !r.valid)
       }
       return (jsonString(["ok": true, "tasks": [] as [Any]]), false)
+    case "ade_review_diff":
+      if let rb = reviewBridge {
+        return (rb.getDiff(), false)
+      }
+      let ds = agulKernel.diffStats(diffText: (args["diff"] as? String) ?? "")
+      return (jsonString(["ok": true, "files": ds.files, "added": ds.added, "removed": ds.removed]), false)
+    case "ade_get_trajectory":
+      let limit = max(1, min(100, (args["limit"] as? Int) ?? 30))
+      if let rb = reviewBridge {
+        return (rb.getTrajectory(limit), false)
+      }
+      return (jsonString(["ok": true, "turns": 0, "events": [] as [Any]]), false)
     default:
       return ("Unknown tool: \(name)", true)
     }
@@ -906,6 +934,22 @@ public final class DualProtocolRouter: @unchecked Sendable {
           "prompt": ["type": "string"],
           "intervalSec": ["type": "integer"],
         ],
+      ],
+    ],
+    [
+      "name": "ade_review_diff",
+      "description": "Return workspace unified git diff summary (+added/-removed/files) computed by Pure-Alien trajectory_review.",
+      "inputSchema": [
+        "type": "object",
+        "properties": ["diff": ["type": "string"]],
+      ],
+    ],
+    [
+      "name": "ade_get_trajectory",
+      "description": "Return live 3-lane (Input / Model / Tools) execution trajectory events for developer inspection.",
+      "inputSchema": [
+        "type": "object",
+        "properties": ["limit": ["type": "integer"]],
       ],
     ],
     ]
