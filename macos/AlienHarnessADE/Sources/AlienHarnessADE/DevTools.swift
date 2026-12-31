@@ -518,20 +518,23 @@ public final class ADEDevTools: @unchecked Sendable {
 
   // MARK: - Shared
 
-  /// Resolves `path` to its git repository and refuses anything outside the workspace.
+  /// Resolves `path`, a folder or a file, to its git repository and refuses anything outside the workspace.
   private func repoRoot(_ path: String?, workspace: String) throws -> String {
     let ws = Self.real(workspace)
-    let target = Self.real(path.map { $0.hasPrefix("/") ? $0 : ws + "/" + $0 } ?? ws)
+    var target = Self.real(path.map { $0.hasPrefix("/") ? $0 : ws + "/" + $0 } ?? ws)
     guard target == ws || target.hasPrefix(ws + "/") else {
       throw Failure(message: "path is outside the workspace \(ws)")
     }
     var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: target, isDirectory: &isDir), isDir.boolValue else {
-      throw Failure(message: "No such folder: \(target)")
+    guard FileManager.default.fileExists(atPath: target, isDirectory: &isDir) else {
+      throw Failure(message: "No such file or folder: \(target). path is optional; leave it out to use the workspace.")
     }
+    // Agents often pass the file they just edited.
+    if !isDir.boolValue { target = (target as NSString).deletingLastPathComponent }
     if let top = try? git(["rev-parse", "--show-toplevel"], target) {
       let r = Self.real(top.trimmingCharacters(in: .whitespacesAndNewlines))
-      return r == ws || r.hasPrefix(ws + "/") ? r : target
+      // When the top is above the workspace, the workspace is the widest part we may use.
+      return r == ws || r.hasPrefix(ws + "/") ? r : ws
     }
     let kids = ((try? FileManager.default.contentsOfDirectory(atPath: target)) ?? []).sorted()
       .filter { FileManager.default.fileExists(atPath: "\(target)/\($0)/.git") }
@@ -668,7 +671,7 @@ public final class ADEDevTools: @unchecked Sendable {
         "properties": [
           "action": ["type": "string", "enum": ["explore", "callers", "hotspots"]],
           "query": ["type": "string", "description": "Symbol or path (explore, callers)"],
-          "path": ["type": "string", "description": "Repository folder inside the workspace (default: the workspace)"],
+          "path": ["type": "string", "description": "A repository inside the workspace, or a file in one; the whole repository is used (default: the workspace)"],
           "limit": ["type": "integer", "description": "hotspots: how many (default 10)"],
         ],
         "required": ["action"],
@@ -681,7 +684,7 @@ public final class ADEDevTools: @unchecked Sendable {
         "type": "object",
         "properties": [
           "base": ["type": "string", "description": "Commit to compare with (default HEAD)"],
-          "path": ["type": "string", "description": "Repository folder inside the workspace"],
+          "path": ["type": "string", "description": "A repository inside the workspace, or a file in one; the whole repository is used (default: the workspace)"],
         ],
       ],
     ],
@@ -698,7 +701,7 @@ public final class ADEDevTools: @unchecked Sendable {
           "sizes": ["type": "array", "items": ["type": "integer"], "description": "Three rising values for {n}"],
           "growth": ["type": "string", "enum": ["flat", "linear"], "description": "Allowed growth (default flat)"],
           "timeout_s": ["type": "integer", "description": "For the whole call (default 60, max 90)"],
-          "path": ["type": "string", "description": "Repository folder inside the workspace"],
+          "path": ["type": "string", "description": "A repository inside the workspace, or a file in one; the whole repository is used (default: the workspace)"],
         ],
         "required": ["command"],
       ],
