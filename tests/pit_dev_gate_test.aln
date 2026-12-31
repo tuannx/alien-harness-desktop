@@ -109,8 +109,30 @@
          (assert-v (dg/complexity-verdict 26 27 0 0 155 172) nil "cx-branches" "branches 26 -> 27 (limit 15)")
          (assert-v (dg/complexity-verdict 3 9 1 2 20 60) t "cx-ok" ok))))
 
+;; Assert a warning decision for non-test code.
+(def- assert-adv ((want bool) (c0 i64) (c1 i64) (d0 i64) (d1 i64) (l0 i64) (l1 i64) (msg str)) -> bool !io
+  (let ((got (dg/complexity-advisory-p nil c0 c1 d0 d1 l0 l1)))
+    (assert-true (if want got (not got)) msg)))
+
+;; Only test code and small steps in old debt are warnings.
+(def- test-advisory () -> bool !io
+  (and (assert-true (dg/complexity-advisory-p t 0 99 0 9 0 999) "test code")
+       (assert-adv t 26 28 0 0 10 10 "two branches")
+       (assert-adv t 16 17 0 0 10 10 "just over the limit before")
+       (assert-adv nil 26 29 0 0 10 10 "three branches")
+       (assert-adv nil 15 16 0 0 10 10 "crosses the branch limit")
+       (assert-adv nil 0 16 0 0 0 10 "new function")
+       (assert-adv nil 26 27 3 4 10 10 "deeper loop")
+       (assert-adv t 26 27 3 3 10 10 "same loop depth")
+       (assert-adv t 26 27 1 2 10 10 "loop depth within the limit")
+       (assert-adv t 26 27 0 0 155 165 "ten lines")
+       (assert-adv nil 26 27 0 0 155 166 "eleven lines")
+       (assert-adv nil 26 27 0 0 150 151 "crosses the line limit")
+       (assert-adv t 26 27 0 0 151 152 "one line over")
+       (assert-adv t 26 27 0 0 20 90 "lines within the limit")))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 !io
-  (if (and (test-limit) (test-single) (test-mem) (test-class-invalid) (test-class) (test-growth) (test-complexity))
+  (if (and (test-limit) (test-single) (test-mem) (test-class-invalid) (test-class) (test-growth) (test-complexity) (test-advisory))
     (progn (print "[PASS] dev_gate") 0)
     1))

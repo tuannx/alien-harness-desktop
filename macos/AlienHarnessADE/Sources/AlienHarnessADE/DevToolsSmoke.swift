@@ -82,7 +82,7 @@ enum DevToolsSmoke {
     write(root + "/b.c", "int helper(int x);\n" + busy.joined(separator: "\n"))
     write(root + "/c.swift", "func f() {}")
     check("a long file of simple functions passes", "ade_complexity", [:]) { o, e in
-      !e && passed(o) && (o["complete"] as? Bool) == false && (o["functions_length_unknown"] as? Int) == 20 && (o["files_not_judged"] as? [String]) == ["c.swift"]
+      !e && passed(o) && (o["complete"] as? Bool) == false && (o["functions_length_unknown"] as? Int) == 20 && (o["note"] as? String)?.contains("1 .swift") == true
     }
     let hot = (0..<120).map { "int hot\($0)(int x) { for (;x;x--) for (;x;x--) if (x > 1) return helper(x); return x; }" }
     let long = (0..<16).map { "  if (x == \($0)) return 1;" }.joined(separator: "\n")
@@ -123,9 +123,15 @@ enum DevToolsSmoke {
     check("a moved file keeps its old numbers", "ade_complexity", [:]) { o, _ in passed(o) && (o["functions_checked"] as? Int) == 1 }
     write(root + "/J.java", "class J { int f(int x) { return x; } }")
     write(root + "/\u{E9}.swift", "func f() {}")
-    check("unmeasured files are named", "ade_complexity", [:]) { o, _ in
-      (o["complete"] as? Bool) == false && (o["files_not_judged_total"] as? Int) == 2
+    check("unmeasured languages get one line", "ade_complexity", [:]) { o, _ in
+      let note = (o["note"] as? String) ?? ""
+      return note.contains("1 .java") && note.contains("1 .swift") && o["files_not_judged"] == nil
     }
+    write(root + "/half.rs", "struct B; impl B { fn walk(&self) -> i32 { 1 } }\nfn ok() -> i32 { 1 }\n")
+    check("a partly measured file is named", "ade_complexity", [:]) { o, _ in
+      (o["complete"] as? Bool) == false && (o["files_not_judged"] as? [String]) == ["half.rs"]
+    }
+    try? fm.removeItem(atPath: root + "/half.rs")
     write(root + "/evil.sh", "#!/bin/sh\ntouch \(root)/ran\ncat\n")
     chmod(root + "/evil.sh", 0o755)
     for (k, v) in [("core.fsmonitor", root + "/evil.sh"), ("filter.x.clean", root + "/evil.sh"), ("diff.x.textconv", root + "/evil.sh")] {
@@ -161,6 +167,54 @@ enum DevToolsSmoke {
     write(root + "/two.py", "def walk(self, x):\n\(ifs)\n")
     write(root + "/three.py", "def walk(self, x):\n\(ifs)\n")
     check("one moved function does not excuse two", "ade_complexity", [:]) { o, _ in (o["failures_total"] as? Int) == 2 }
+    for f in ["two.py", "three.py"] { try? fm.removeItem(atPath: root + "/" + f) }
+
+    // Warnings. moved.py holds a 31-branch method from the last commit.
+    func py(_ n: Int) -> String { (0..<n).map { "    if x == \($0): return \($0)" }.joined(separator: "\n") }
+    func method(_ n: Int) -> String { "class A:\n  def walk(self, x):\n\(py(n))\n    return 0\n" }
+    func totals(_ o: [String: Any]) -> [Int] { [(o["failures_total"] as? Int) ?? 0, (o["warnings_total"] as? Int) ?? 0] }
+    write(root + "/moved.py", method(32))
+    check("a small step in old debt warns", "ade_complexity", [:]) { o, _ in passed(o) && totals(o) == [0, 1] }
+    write(root + "/moved.py", method(33))
+    check("a larger step fails", "ade_complexity", [:]) { o, _ in !passed(o) && totals(o) == [1, 0] }
+    write(root + "/moved.py", method(30))
+    try? fm.createDirectory(atPath: root + "/tests", withIntermediateDirectories: true)
+    write(root + "/tests/t.py", "def suite(x):\n\(py(20))\n")
+    check("test code warns", "ade_complexity", [:]) { o, _ in passed(o) && totals(o) == [0, 1] }
+    try? fm.removeItem(atPath: root + "/tests")
+    total += 1
+    let paths = ["a/tests/x.c": true, "a/foo_test.go": true, "test_x.py": true, "a.spec.ts": true, "src/latest.c": false, "contest/a.c": false, "attest.py": false]
+    if paths.contains(where: { ADEDevTools.isTest($0.key) != $0.value }) { failed += 1; print("[FAIL] dev-tools: test path names") }
+
+    // Answers that do not fit must say so.
+    try? fm.createDirectory(atPath: root + "/many", withIntermediateDirectories: true)
+    for i in 0..<30 { write(root + "/many/m\(i).py", "def twin(x):\n    return x\ndef use(x):\n    return twin(x)\n") }
+    check("definitions that do not fit are listed", "ade_codegraph", ["action": "callers", "query": "twin"]) { o, _ in
+      let shown = (o["matches"] as? [Any])?.count ?? 0, rest = (o["definitions_without_callers_shown"] as? [String]) ?? []
+      return (o["truncated"] as? Bool) == true && !rest.isEmpty && shown + rest.count == 30
+    }
+    check("explore says when it is cut", "ade_codegraph", ["action": "explore", "query": "twin"]) { o, _ in
+      (o["truncated"] as? Bool) == true && ((o["matches_total"] as? Int) ?? 0) >= 30
+    }
+    try? fm.removeItem(atPath: root + "/many")
+    write(root + "/fan.py", "def hub(x):\n    return x\n" + (0..<60).map { "def spoke\($0)(x):\n    return hub(x)\n" }.joined())
+    check("callers that do not fit are counted", "ade_codegraph", ["action": "callers", "query": "hub"]) { o, _ in
+      (o["truncated"] as? Bool) == true && ((o["matches"] as? [[String: Any]])?.first?["callers_total"] as? Int ?? 0) >= 60
+    }
+    try? fm.removeItem(atPath: root + "/fan.py")
+    check("a complete answer is not marked cut", "ade_codegraph", ["action": "callers", "query": "helper"]) { o, _ in (o["truncated"] as? Bool) == false }
+    let wide = root + "/wide"
+    for i in 0..<30 { try? fm.createDirectory(atPath: "\(wide)/r\(i)/.git", withIntermediateDirectories: true) }
+    total += 1
+    // Outside the test repository, or the tool would use that one.
+    let apart = NSTemporaryDirectory() + "ade-dev-wide-" + UUID().uuidString
+    try? fm.moveItem(atPath: wide, toPath: apart)
+    defer { try? fm.removeItem(atPath: apart) }
+    let names = ADEDevTools(kernel: AgulDesktopKernel(workspacePath: workspace)).call(name: "ade_complexity", args: [:], workspace: apart)?.text ?? ""
+    if (0..<30).contains(where: { !names.contains("r\($0)") }) { failed += 1; print("[FAIL] dev-tools: repository list: \(names.prefix(300))") }
+
+    check("a blocked program gets a hint", "ade_mem_check", ["command": ["/usr/bin/false"], "limit_mb": 50]) { o, _ in (o["hint"] as? String)?.contains("network") == true }
+    check("files left behind are listed", "ade_mem_check", ["command": ["/usr/bin/touch", "left.txt"], "limit_mb": 50]) { o, _ in passed(o) && (o["new_files"] as? [String]) == ["left.txt"] }
     check("null means not given", "ade_complexity", ["base": NSNull(), "path": NSNull()]) { _, e in !e }
 
     check("NUL in a commit name", "ade_complexity", ["base": "HEAD\0x"]) { _, e in e }

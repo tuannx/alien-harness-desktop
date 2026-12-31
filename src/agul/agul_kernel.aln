@@ -71,7 +71,12 @@
        (gate-json id (dg/complexity-verdict
                        (j-int obj "cyc0" 0) (j-int obj "cyc1" 0)
                        (j-int obj "loop0" 0) (j-int obj "loop1" 0)
-                       (j-int obj "loc0" 0) (j-int obj "loc1" 0)) ""))
+                       (j-int obj "loc0" 0) (j-int obj "loc1" 0))
+         (cat ",\"advisory\":"
+              (if (dg/complexity-advisory-p (fx= (j-int obj "test" 0) 1)
+                    (j-int obj "cyc0" 0) (j-int obj "cyc1" 0)
+                    (j-int obj "loop0" 0) (j-int obj "loop1" 0)
+                    (j-int obj "loc0" 0) (j-int obj "loc1" 0)) "true" "false"))))
       (t
        (cat "{\"id\":" (js/json-quote-str id)
             ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))

@@ -5,7 +5,7 @@
 (module dev_gate
   (export
     GateVerdict make-gateverdict gateverdict-pass gateverdict-rule gateverdict-reason
-    effective-limit single-process-p mem-verdict growth-class growth-verdict complexity-verdict)
+    effective-limit single-process-p mem-verdict growth-class growth-verdict complexity-verdict complexity-advisory-p)
 
   ;; Outcome of one gate: pass flag, stable rule id, and a short reason with numbers.
   (struct GateVerdict
@@ -95,4 +95,18 @@
       ((worse-p loop0 loop1 2) (bad-v "cx-loops" (change-str "loop depth" loop0 loop1 2)))
       ((worse-p cyc0 cyc1 15) (bad-v "cx-branches" (change-str "branches" cyc0 cyc1 15)))
       ((worse-p loc0 loc1 150) (bad-v "cx-lines" (change-str "lines" loc0 loc1 150)))
-      (t (ok-v "cx-ok" "within limits or not worse than before")))))
+      (t (ok-v "cx-ok" "within limits or not worse than before"))))
+
+  ;; Return true when a metric is not worse, or was already over its limit and grew by at most slack.
+  (def- small-step-p ((base i64) (head i64) (limit i64) (slack i64)) -> bool
+    (or (not (worse-p base head limit))
+        (and (fx> base limit) (fx<= (fx- head base) slack))))
+
+  ;; Return true when a failed complexity verdict is only a warning: test code, or a small step in
+  ;; old debt (2 branches, 10 lines). New functions and functions that cross a limit always fail.
+  (def complexity-advisory-p
+      ((test bool) (cyc0 i64) (cyc1 i64) (loop0 i64) (loop1 i64) (loc0 i64) (loc1 i64)) -> bool
+    (or test
+        (and (small-step-p loop0 loop1 2 0)
+             (small-step-p cyc0 cyc1 15 2)
+             (small-step-p loc0 loc1 150 10)))))
