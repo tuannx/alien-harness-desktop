@@ -42,7 +42,7 @@
 
 ;; Programs that start others escape a per-process cap.
 (def- test-single () -> bool !io
-  (and (all-refused (list "" "sh" "bash" "zsh" "dash" "fish" "env" "xargs" "make" "gmake"
+  (and (all-refused (list "" "sh" "bash" "zsh" "dash" "fish" "csh" "tcsh" "ksh" "env" "xargs" "make" "gmake"
                           "nohup" "sudo" "time" "taskpolicy" "sandbox-exec" "swift"
                           "xcodebuild" "cargo" "go" "npm" "npx" "pnpm" "yarn"))
        (assert-true (dg/single-process-p "alien-harness") "direct program")

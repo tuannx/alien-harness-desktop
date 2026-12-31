@@ -691,10 +691,9 @@ enum AlienHarnessADEntry {
     }
 
     if args.contains("--mcp-dev") {
-      let env = ProcessInfo.processInfo.environment
-      let ws = env[ADEDevTools.workspaceEnv] ?? workspace
-      ADEDevTools(kernel: AgulDesktopKernel(workspacePath: ws))
-        .runStdio(workspace: ws, readOnly: env[ADEDevTools.accessEnv] == "read")
+      let ws = ProcessInfo.processInfo.environment[ADEDevTools.workspaceEnv] ?? workspace
+      ADEDevTools(kernel: AgulDesktopKernel(shippedOnly: flagValue("--kernel", in: args)))
+        .runStdio(workspace: ws, readOnly: args.contains("--read-only"))
       exit(0)
     }
 

@@ -70,7 +70,7 @@ enum DevToolsSmoke {
     check("a failing program", "ade_mem_check", ["command": ["/usr/bin/false"], "limit_mb": 50]) { o, _ in rule(o) == "mem-command-failed" }
     check("a missing program", "ade_mem_check", ["command": ["./nope"], "limit_mb": 50]) { o, e in e || !passed(o) }
     check("timeout", "ade_mem_check", ["command": ["./a.out", "1", "spin"], "limit_mb": 50, "timeout_s": 1]) { o, _ in !passed(o) }
-    let left = DevProcess.run("/usr/bin/pgrep", ["-f", "a.out 1 spin"], cwd: root, timeout: 5).output
+    let left = DevProcess.run("/usr/bin/pgrep", ["-f", "a.out 1 spin"], cwd: root, timeout: 5).stdout
     if !left.isEmpty { failed += 1; print("[FAIL] dev-tools: a timed-out program is still running") }
     check("writing outside the repository", "ade_mem_check", ["command": ["/usr/bin/touch", NSHomeDirectory() + "/ade-dev-smoke-must-not-exist"], "limit_mb": 50]) { o, _ in !passed(o) }
 
@@ -82,14 +82,14 @@ enum DevToolsSmoke {
     write(root + "/b.c", "int helper(int x);\n" + busy.joined(separator: "\n"))
     write(root + "/c.swift", "func f() {}")
     check("a long file of simple functions passes", "ade_complexity", [:]) { o, e in
-      !e && passed(o) && (o["simple_functions_length_unknown"] as? Int) == 20 && (o["unsupported_changed_files"] as? [String]) == ["c.swift"]
+      !e && passed(o) && (o["complete"] as? Bool) == false && (o["functions_length_unknown"] as? Int) == 20 && (o["files_not_judged"] as? [String]) == ["c.swift"]
     }
     let hot = (0..<120).map { "int hot\($0)(int x) { for (;x;x--) for (;x;x--) if (x > 1) return helper(x); return x; }" }
     let long = (0..<16).map { "  if (x == \($0)) return 1;" }.joined(separator: "\n")
     write(root + "/b.c", "int helper(int x);\n" + hot.joined(separator: "\n") + "\nint buried(int x) {\n\(long)\n  return 0;\n}\n")
     check("one bad function in a long file is found", "ade_complexity", [:]) { o, e in
       let f = (o["failures"] as? [[String: Any]]) ?? []
-      return !e && !passed(o) && f.count == 1 && (f[0]["function"] as? String) == "b.c::buried"
+      return !e && !passed(o) && f.count == 1 && (f[0]["function"] as? String)?.hasSuffix("::buried") == true
     }
     try? fm.removeItem(atPath: root + "/b.c")
     write(src, clean + "\nint tangled(int x) {\n\(branches)\n  return 0;\n}\n")
@@ -104,8 +104,76 @@ enum DevToolsSmoke {
     write(root + "/third_party/v.aln", "(module v (export big)\n (def big ((x i64)) -> i64 (cond \(String(repeating: "((fx= x 1) 2) ", count: 20))(t 0))))\n")
     write(src, clean)
     check("third-party code is skipped, and says so", "ade_complexity", [:]) { o, e in
-      !e && passed(o) && ((o["third_party_functions_skipped"] as? Int) ?? 0) > 0
+      !e && passed(o) && (o["third_party_files_skipped"] as? Int) == 1
     }
+    // Cases found in review.
+    try? fm.removeItem(atPath: root + "/c.swift")
+    let ifs = (0..<30).map { "    if x == \($0): return \($0)" }.joined(separator: "\n")
+    write(root + "/k.py", "class A:\n  def walk(self, x):\n\(ifs)\n    return 0\n")
+    check("a new method is judged", "ade_complexity", [:]) { o, _ in
+      ((o["failures"] as? [[String: Any]])?.first?["function"] as? String)?.hasSuffix("A::walk") == true
+    }
+    func commit() -> Bool {
+      sh("/usr/bin/git", ["add", "-A"]) && sh("/usr/bin/git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "more"])
+    }
+    write(root + "/.gitattributes", "k.py export-ignore\n")
+    if !commit() { failed += 1; print("[FAIL] dev-tools: could not commit") }
+    check("export-ignore does not make old code new", "ade_complexity", [:]) { o, _ in passed(o) && (o["complete"] as? Bool) == true }
+    _ = sh("/usr/bin/git", ["mv", "k.py", "moved.py"])
+    check("a moved file keeps its old numbers", "ade_complexity", [:]) { o, _ in passed(o) && (o["functions_checked"] as? Int) == 1 }
+    write(root + "/J.java", "class J { int f(int x) { return x; } }")
+    write(root + "/\u{E9}.swift", "func f() {}")
+    check("unmeasured files are named", "ade_complexity", [:]) { o, _ in
+      (o["complete"] as? Bool) == false && (o["files_not_judged_total"] as? Int) == 2
+    }
+    write(root + "/evil.sh", "#!/bin/sh\ntouch \(root)/ran\ncat\n")
+    chmod(root + "/evil.sh", 0o755)
+    for (k, v) in [("core.fsmonitor", root + "/evil.sh"), ("filter.x.clean", root + "/evil.sh"), ("diff.x.textconv", root + "/evil.sh")] {
+      _ = sh("/usr/bin/git", ["config", k, v])
+    }
+    write(root + "/.gitattributes", "* filter=x diff=x\n")
+    write(src, clean + "\n")
+    check("repository settings do not run programs", "ade_complexity", [:]) { _, e in !e && !fm.fileExists(atPath: root + "/ran") }
+    let sub = root + "/sub"
+    try? fm.createDirectory(atPath: sub, withIntermediateDirectories: true)
+    for d in ["objects", "refs"] { _ = sh("/bin/cp", ["-R", root + "/.git/" + d, sub + "/" + d]) }
+    write(sub + "/HEAD", (try? String(contentsOfFile: root + "/.git/HEAD", encoding: .utf8)) ?? "")
+    write(sub + "/config", "[core]\n\tbare = false\n\tworktree = ..\n\tfsmonitor = \(root)/evil.sh\n")
+    check("an embedded repository does not run programs", "ade_complexity", ["path": "sub"]) { _, e in e && !fm.fileExists(atPath: root + "/ran") }
+
+    check("NUL in a commit name", "ade_complexity", ["base": "HEAD\0x"]) { _, e in e }
+    check("NUL in a command", "ade_mem_check", ["command": ["./a.out", "1\0x"], "limit_mb": 50]) { _, e in e }
+    check("sizes of the wrong type", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 50, "sizes": ["1", "2", "4"]]) { _, e in e }
+    check("{n} without sizes", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 50]) { _, e in e }
+    check("an option instead of a program", "ade_mem_check", ["command": ["-m", "9999", "./a.out", "1"], "limit_mb": 50]) { _, e in e }
+    check("a script", "ade_mem_check", ["command": ["./evil.sh"], "limit_mb": 50]) { _, e in e }
+    check("another shell", "ade_mem_check", ["command": ["/bin/csh", "-c", "true"], "limit_mb": 50]) { _, e in e }
+    write(root + "/s.c", "#include <spawn.h>\n#include <unistd.h>\nextern char **environ;\nint main(void) { pid_t p; char *a[] = {\"/bin/echo\", 0};\n"
+      + "if (fork() >= 0) return 1; if (posix_spawn(&p, a[0], 0, 0, a, environ) == 0) return 2; return 0; }\n")
+    _ = sh("/usr/bin/cc", [root + "/s.c", "-o", root + "/s.out"])
+    check("child processes are blocked", "ade_mem_check", ["command": ["./s.out"], "limit_mb": 50]) { o, _ in passed(o) }
+
+    let local = ["POST /mcp HTTP/1.1", "Host: 127.0.0.1:7342"]
+    let requests: [([String], Bool)] = [
+      (local, true), (local + ["Origin: http://localhost:3000"], true), (local + ["Origin: https://example.com"], false),
+      (local + ["Origin: null"], false), (["POST /mcp HTTP/1.1", "Host: rebind.example:7342"], false),
+      (local + ["Origin: http://127.0.0.1.example.com"], false),
+    ]
+    total += 1
+    if requests.contains(where: { ProtocolServerManager.isLocalRequest($0.0) != $0.1 }) { failed += 1; print("[FAIL] dev-tools: local request check") }
+    let router = DualProtocolRouter(harnessPath: "/usr/bin/false", workspacePath: root, agulKernel: AgulDesktopKernel(workspacePath: workspace))
+    let over = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_mem_check\",\"arguments\":{\"command\":[\"./a.out\",\"1\"],\"limit_mb\":50}}}")
+    total += 1
+    if over.responses.first?.contains("Unknown tool") != true { failed += 1; print("[FAIL] dev-tools: the app server runs programs") }
+
+    // A code graph server that answers once and then stops reading must not take this process down.
+    write(root + "/fake.sh", "#!/bin/sh\nread l\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nexec 0<&-\nsleep 1\n")
+    chmod(root + "/fake.sh", 0o755)
+    setenv("ADE_RULITE_BIN", root + "/fake.sh", 1)
+    let broken = ADEDevTools(kernel: AgulDesktopKernel(workspacePath: workspace)).call(name: "ade_codegraph", args: ["action": "hotspots"], workspace: root)
+    unsetenv("ADE_RULITE_BIN")
+    total += 1
+    if broken?.isError != true { failed += 1; print("[FAIL] dev-tools: broken code graph server") }
     print(failed == 0 ? "[PASS] dev-tools: \(total) checks" : "[FAIL] dev-tools: \(failed) of \(total) failed")
     return failed == 0 ? 0 : 1
   }

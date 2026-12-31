@@ -36,10 +36,10 @@
       ((equal s (car xs)) t)
       (t (member-str-p s (cdr xs)))))
 
-  ;; Return false for programs that start others: the memory cap covers one process only.
+  ;; Return false for programs whose job is to start others, which the memory check blocks. Lowercase names.
   (def single-process-p ((base-name str)) -> bool
     (not (member-str-p base-name
-           (list "" "sh" "bash" "zsh" "dash" "fish" "env" "xargs" "make" "gmake" "nohup"
+           (list "" "sh" "bash" "zsh" "dash" "fish" "csh" "tcsh" "ksh" "env" "xargs" "make" "gmake" "nohup"
                  "sudo" "time" "taskpolicy" "sandbox-exec" "swift" "xcodebuild" "cargo"
                  "go" "npm" "npx" "pnpm" "yarn"))))
 

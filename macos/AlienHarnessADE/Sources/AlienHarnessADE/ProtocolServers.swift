@@ -635,7 +635,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
       }
       return (jsonString(["ok": true, "turns": 0, "events": [] as [Any]]), false)
     default:
-      if let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
+      if ADEDevTools.readOnlyTools.contains(name), let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
       return ("Unknown tool: \(name)", true)
     }
   }
@@ -956,7 +956,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
         "properties": ["limit": ["type": "integer"]],
       ],
     ],
-    ] + ADEDevTools.schema
+    ] + ADEDevTools.readOnlySchema
   }
 
   // MARK: - Stdio Entrypoints
@@ -1156,6 +1156,24 @@ public final class ProtocolServerManager {
     recvNext()
   }
 
+  /// A web page can reach loopback too, directly or through a DNS name that points here. Browsers send
+  /// Origin and Host truthfully, so refuse anything that is not local. Other clients send no Origin.
+  nonisolated static func isLocalRequest(_ headerLines: [String]) -> Bool {
+    for line in headerLines.dropFirst() {
+      let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+      guard parts.count == 2 else { continue }
+      let url: String
+      switch parts[0].lowercased() {
+      case "origin": url = parts[1]
+      case "host": url = "http://" + parts[1]
+      default: continue
+      }
+      guard let host = URLComponents(string: url)?.host?.lowercased(),
+            ["127.0.0.1", "localhost", "[::1]", "::1"].contains(host) else { return false }
+    }
+    return true
+  }
+
   nonisolated private static func serveMcpHttpConnection(
     _ conn: NWConnection,
     router: DualProtocolRouter,
@@ -1199,6 +1217,12 @@ public final class ProtocolServerManager {
           let headerStr = String(decoding: box.buf[..<range.lowerBound], as: UTF8.self)
           let headerLines = headerStr.components(separatedBy: "\r\n")
           let firstLine = headerLines.first ?? ""
+          guard isLocalRequest(headerLines) else {
+            onEvent("refused: not a local request")
+            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
+            return
+          }
           var contentLen = 0
           for line in headerLines {
             if line.lowercased().hasPrefix("content-length:") {
