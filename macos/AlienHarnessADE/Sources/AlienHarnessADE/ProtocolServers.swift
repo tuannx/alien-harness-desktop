@@ -85,6 +85,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
   private let scheduleBridge: ADEScheduleBridge?
   private let reviewBridge: ADEReviewBridge?
   public let agulKernel: AgulDesktopKernel
+  private let devTools: ADEDevTools
 
   public init(
     harnessPath: String,
@@ -105,7 +106,9 @@ public final class DualProtocolRouter: @unchecked Sendable {
     self.catalogProviders = catalogProviders
     self.defaultProvider = defaultProvider
     self.defaultModel = defaultModel
-    self.agulKernel = agulKernel ?? AgulDesktopKernel(workspacePath: workspacePath)
+    let kernel = agulKernel ?? AgulDesktopKernel(workspacePath: workspacePath)
+    self.agulKernel = kernel
+    self.devTools = ADEDevTools(kernel: kernel)
     self.liveBridge = liveBridge
     self.governanceBridge = governanceBridge
     self.scheduleBridge = scheduleBridge
@@ -632,6 +635,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
       }
       return (jsonString(["ok": true, "turns": 0, "events": [] as [Any]]), false)
     default:
+      if let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
       return ("Unknown tool: \(name)", true)
     }
   }
@@ -952,7 +956,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
         "properties": ["limit": ["type": "integer"]],
       ],
     ],
-    ]
+    ] + ADEDevTools.schema
   }
 
   // MARK: - Stdio Entrypoints

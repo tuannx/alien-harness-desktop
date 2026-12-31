@@ -43,6 +43,7 @@ PLUGINS = [
     "grailguard",
     "automation_scheduler",
     "trajectory_review",
+    "dev_gate",
 ]
 
 AGUL_MODS = [

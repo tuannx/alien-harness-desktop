@@ -11,6 +11,7 @@
   (import grailguard :as gg)
   (import automation_scheduler :as sch)
   (import trajectory_review :as tr)
+  (import dev_gate :as dg)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -44,6 +45,36 @@
          ",\"risk\":" (js/json-quote-str (str (gg/guardverdict-risk v)))
          ",\"ruleId\":" (js/json-quote-str (gg/guardverdict-rule-id v))
          ",\"reason\":" (js/json-quote-str (gg/guardverdict-reason v)) "}"))
+
+  ;; Serialize a developer gate verdict plus extra JSON fields (each starting with a comma).
+  (def- gate-json ((id str) (v dg/GateVerdict) (extra str)) -> str
+    (cat "{\"id\":" (js/json-quote-str id)
+         ",\"ok\":true,\"pass\":" (if (dg/gateverdict-pass v) "true" "false")
+         ",\"rule\":" (js/json-quote-str (dg/gateverdict-rule v))
+         ",\"reason\":" (js/json-quote-str (dg/gateverdict-reason v)) extra "}"))
+
+  ;; Handle the developer gate ops (dev_*), kept apart from dispatch-op.
+  (def- (dispatch-dev-op v) ((id str) (op str) (obj (map str v))) -> str
+    (cond
+      ((equal op "dev_mem_plan")
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":true,\"limit\":" (str (dg/effective-limit (j-int obj "requested" 0) (j-int obj "budget" 0)))
+            ",\"single\":" (if (dg/single-process-p (j-str obj "program" "")) "true" "false") "}"))
+      ((equal op "dev_mem_verdict")
+       (gate-json id (dg/mem-verdict (j-int obj "peak" 0) (j-int obj "limit" 0) (j-int obj "rc" -1)) ""))
+      ((equal op "dev_growth_verdict")
+       (let ((cls (dg/growth-class (j-int obj "n0" 0) (j-int obj "n1" 0) (j-int obj "n2" 0)
+                    (j-int obj "p0" 0) (j-int obj "p1" 0) (j-int obj "p2" 0))))
+         (gate-json id (dg/growth-verdict cls (j-str obj "allowed" "flat"))
+           (cat ",\"growth\":" (js/json-quote-str (str cls))))))
+      ((equal op "dev_complexity_verdict")
+       (gate-json id (dg/complexity-verdict
+                       (j-int obj "cyc0" 0) (j-int obj "cyc1" 0)
+                       (j-int obj "loop0" 0) (j-int obj "loop1" 0)
+                       (j-int obj "loc0" 0) (j-int obj "loc1" 0)) ""))
+      (t
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
 
   ;; Handle one decoded JSONL kernel op object.
   (def- (dispatch-op v) ((id str) (op str) (obj (map str v))) -> str
@@ -210,7 +241,10 @@
         (let ((v (cdr parsed)))
           (if (not (mapp v))
             "{\"id\":\"\",\"ok\":false,\"error\":\"non_object\"}"
-            (dispatch-op (j-str v "id" "") (j-str v "op" "") v))))))
+            (let ((op (j-str v "op" "")))
+              (if (fx= (string-find op "dev_" 0) 0)
+                (dispatch-dev-op (j-str v "id" "") op v)
+                (dispatch-op (j-str v "id" "") op v))))))))
 
   ;; Persistent stdio JSONL server loop (exits cleanly on EOF).
   (def serve-kernel-stdio () -> i64 !io

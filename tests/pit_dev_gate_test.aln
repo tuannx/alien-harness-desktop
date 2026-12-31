@@ -1,0 +1,116 @@
+;;; tests/pit_dev_gate_test.aln -- Mutation-hardened tests for dev_gate.aln.
+
+(import dev_gate :as dg)
+
+;; Assert a condition, printing the label on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two integers match.
+(def- assert-int ((got i64) (want i64) (msg str)) -> bool !io
+  (assert-true (fx= got want) (cat msg ": got=" (str got) " want=" (str want))))
+
+;; Assert a verdict has the expected pass flag, rule, and reason.
+(def- assert-v ((v dg/GateVerdict) (pass bool) (rule str) (reason str)) -> bool !io
+  (and (assert-true (equal (dg/gateverdict-rule v) rule)
+         (cat "rule got=" (dg/gateverdict-rule v) " want=" rule))
+       (assert-true (if pass (dg/gateverdict-pass v) (not (dg/gateverdict-pass v)))
+         (cat "pass flag for " rule))
+       (assert-true (equal (dg/gateverdict-reason v) reason)
+         (cat "reason got=" (dg/gateverdict-reason v)))))
+
+;; Assert a growth class.
+(def- assert-cls ((got sym) (want sym) (msg str)) -> bool !io
+  (assert-true (eq got want) (cat msg ": got=" (str got) " want=" (str want))))
+
+;; A request may tighten a committed budget but never loosen it.
+(def- test-limit () -> bool !io
+  (and (assert-int (dg/effective-limit 100 0) 100 "no budget")
+       (assert-int (dg/effective-limit 1 -1) 1 "negative budget")
+       (assert-int (dg/effective-limit 5 1) 1 "smallest budget")
+       (assert-int (dg/effective-limit 0 50) 50 "no request")
+       (assert-int (dg/effective-limit -5 50) 50 "negative request")
+       (assert-int (dg/effective-limit 1 50) 1 "smallest request")
+       (assert-int (dg/effective-limit 40 50) 40 "tighter")
+       (assert-int (dg/effective-limit 90 50) 50 "looser")))
+
+;; Assert every listed program is refused.
+(def- all-refused ((xs (list str))) -> bool !io
+  (if (null xs) t
+    (and (assert-true (not (dg/single-process-p (car xs))) (cat "refuse " (car xs)))
+         (all-refused (cdr xs)))))
+
+;; Programs that start others escape a per-process cap.
+(def- test-single () -> bool !io
+  (and (all-refused (list "" "sh" "bash" "zsh" "dash" "fish" "env" "xargs" "make" "gmake"
+                          "nohup" "sudo" "time" "taskpolicy" "sandbox-exec" "swift"
+                          "xcodebuild" "cargo" "go" "npm" "npx" "pnpm" "yarn"))
+       (assert-true (dg/single-process-p "alien-harness") "direct program")
+       (assert-true (dg/single-process-p "shell") "prefix is not a match")))
+
+;; Peak, limit, and exit code rules, including both sides of each boundary.
+(def- test-mem () -> bool !io
+  (and (assert-v (dg/mem-verdict 10 0 0) nil "mem-no-limit" "no memory limit was given")
+       (assert-v (dg/mem-verdict 1 1 0) t "mem-ok" "peak 1 bytes is within 1")
+       (assert-v (dg/mem-verdict 0 10 0) nil "mem-no-measure" "peak footprint was not measured")
+       (assert-v (dg/mem-verdict 11 10 0) nil "mem-over-limit" "peak 11 bytes is over the limit of 10")
+       (assert-v (dg/mem-verdict 11 10 137) nil "mem-over-limit" "peak 11 bytes is over the limit of 10")
+       (assert-v (dg/mem-verdict 10 10 0) t "mem-ok" "peak 10 bytes is within 10")
+       (assert-v (dg/mem-verdict 5 10 1) nil "mem-command-failed" "command exited with code 1")
+       (assert-v (dg/mem-verdict 5 10 -1) nil "mem-command-failed" "command exited with code -1")))
+
+;; Bad sizes or missing peaks are never classified.
+(def- test-class-invalid () -> bool !io
+  (let ((m 1048576))
+    (and (assert-cls (dg/growth-class 0 2 4 m m m) 'invalid "zero size")
+         (assert-cls (dg/growth-class 1 1 4 m m m) 'invalid "equal n0 n1")
+         (assert-cls (dg/growth-class 1 4 4 m m m) 'invalid "equal n1 n2")
+         (assert-cls (dg/growth-class 1 2 4 0 m m) 'invalid "p0 missing")
+         (assert-cls (dg/growth-class 1 2 4 m 0 m) 'invalid "p1 missing")
+         (assert-cls (dg/growth-class 1 2 4 m m 0) 'invalid "p2 missing"))))
+
+;; Growth classes at 1 MiB scale, including both sides of each threshold.
+(def- test-class () -> bool !io
+  (let ((m 1048576))
+    (and (assert-cls (dg/growth-class 1 2 3 1 1 1) 'flat "smallest valid")
+         (assert-cls (dg/growth-class 1 2 4 m m (fx* 2 m)) 'flat "exactly 1 MiB is noise")
+         (assert-cls (dg/growth-class 1 2 4 m (fx+ m 400000) (fx+ (fx* 2 m) 1)) 'linear "just over noise")
+         (assert-cls (dg/growth-class 1 2 4 (fx* 100 m) (fx* 102 m) (fx* 105 m)) 'flat "5 percent")
+         (assert-cls (dg/growth-class 1 2 4 (fx* 100 m) (fx* 102 m) (fx* 106 m)) 'linear "6 percent")
+         (assert-cls (dg/growth-class 1 2 4 (fx* 10 m) (fx* 20 m) (fx* 40 m)) 'linear "linear")
+         (assert-cls (dg/growth-class 1 2 4 (fx* 10 m) (fx* 20 m) (fx* 50 m)) 'linear "slope 1.5")
+         (assert-cls (dg/growth-class 1 2 4 (fx* 10 m) (fx* 20 m) (fx* 51 m)) 'superlinear "over 1.5")
+         (assert-cls (dg/growth-class 1 3 4 (fx* 10 m) (fx* 30 m) (fx* 46 m)) 'superlinear "wide first step")
+         (assert-cls (dg/growth-class 1 3 4 (fx* 10 m) (fx* 30 m) (fx* 41 m)) 'linear "wide first step linear")
+         (assert-cls (dg/growth-class 3 5 9 (fx* 10 m) (fx* 20 m) (fx* 50 m)) 'linear "offset sizes")
+         (assert-cls (dg/growth-class 1 2 4 (fx* 10 m) (fx* 40 m) (fx* 160 m)) 'superlinear "quadratic"))))
+
+;; Growth verdicts for each class and allowance.
+(def- test-growth () -> bool !io
+  (and (assert-v (dg/growth-verdict 'invalid "linear") nil "growth-invalid"
+         "need three rising sizes with measured peaks")
+       (assert-v (dg/growth-verdict 'flat "flat") t "growth-flat" "memory does not grow with input size")
+       (assert-v (dg/growth-verdict 'linear "linear") t "growth-linear"
+         "memory grows in line with input size")
+       (assert-v (dg/growth-verdict 'linear "flat") nil "growth-linear"
+         "memory grows with input size, expected flat")
+       (assert-v (dg/growth-verdict 'superlinear "linear") nil "growth-superlinear"
+         "memory grows faster than input size")))
+
+;; Complexity limits, new functions, and old debt that did not get worse.
+(def- test-complexity () -> bool !io
+  (let ((ok "within limits or not worse than before"))
+    (and (assert-v (dg/complexity-verdict 0 15 0 2 0 150) t "cx-ok" ok)
+         (assert-v (dg/complexity-verdict 0 16 0 0 0 10) nil "cx-branches" "branches 0 -> 16 (limit 15)")
+         (assert-v (dg/complexity-verdict 0 1 0 3 0 10) nil "cx-loops" "loop depth 0 -> 3 (limit 2)")
+         (assert-v (dg/complexity-verdict 0 1 0 0 0 151) nil "cx-lines" "lines 0 -> 151 (limit 150)")
+         (assert-v (dg/complexity-verdict 26 26 4 4 155 155) t "cx-ok" ok)
+         (assert-v (dg/complexity-verdict 26 25 0 0 155 154) t "cx-ok" ok)
+         (assert-v (dg/complexity-verdict 26 27 0 0 155 172) nil "cx-branches" "branches 26 -> 27 (limit 15)")
+         (assert-v (dg/complexity-verdict 3 9 1 2 20 60) t "cx-ok" ok))))
+
+;; Run every suite.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-limit) (test-single) (test-mem) (test-class-invalid) (test-class) (test-growth) (test-complexity))
+    (progn (print "[PASS] dev_gate") 0)
+    1))

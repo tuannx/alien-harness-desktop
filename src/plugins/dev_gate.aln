@@ -1,0 +1,98 @@
+;;; src/plugins/dev_gate.aln -- Pure-Alien (--strict-types --caps none) pass/fail rules
+;;; for the developer gates: peak memory, memory growth, and function complexity.
+;;; The host measures; this module decides. Missing measurements always fail.
+
+(module dev_gate
+  (export
+    GateVerdict make-gateverdict gateverdict-pass gateverdict-rule gateverdict-reason
+    effective-limit single-process-p mem-verdict growth-class growth-verdict complexity-verdict)
+
+  ;; Outcome of one gate: pass flag, stable rule id, and a short reason with numbers.
+  (struct GateVerdict
+    (pass bool)
+    (rule str)
+    (reason str))
+
+  ;; Build a passing verdict.
+  (def- ok-v ((rule str) (reason str)) -> GateVerdict
+    (make-gateverdict t rule reason))
+
+  ;; Build a failing verdict.
+  (def- bad-v ((rule str) (reason str)) -> GateVerdict
+    (make-gateverdict nil rule reason))
+
+  ;; Combine a requested limit with the committed budget. A request can only tighten it.
+  (def effective-limit ((requested i64) (budget i64)) -> i64
+    (cond
+      ((fx<= budget 0) requested)
+      ((fx<= requested 0) budget)
+      ((fx< requested budget) requested)
+      (t budget)))
+
+  ;; Return true when s is one of xs.
+  (def- member-str-p ((s str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal s (car xs)) t)
+      (t (member-str-p s (cdr xs)))))
+
+  ;; Return false for programs that start others: the memory cap covers one process only.
+  (def single-process-p ((base-name str)) -> bool
+    (not (member-str-p base-name
+           (list "" "sh" "bash" "zsh" "dash" "fish" "env" "xargs" "make" "gmake" "nohup"
+                 "sudo" "time" "taskpolicy" "sandbox-exec" "swift" "xcodebuild" "cargo"
+                 "go" "npm" "npx" "pnpm" "yarn"))))
+
+  ;; Judge one run from its peak footprint, limit (both bytes), and exit code.
+  (def mem-verdict ((peak i64) (limit i64) (rc i64)) -> GateVerdict
+    (cond
+      ((fx<= limit 0) (bad-v "mem-no-limit" "no memory limit was given"))
+      ((fx<= peak 0) (bad-v "mem-no-measure" "peak footprint was not measured"))
+      ((fx> peak limit)
+       (bad-v "mem-over-limit" (cat "peak " (str peak) " bytes is over the limit of " (str limit))))
+      ((not (fx= rc 0)) (bad-v "mem-command-failed" (cat "command exited with code " (str rc))))
+      (t (ok-v "mem-ok" (cat "peak " (str peak) " bytes is within " (str limit))))))
+
+  ;; Growth smaller than this is noise: 1 MiB, or 5 percent of the first peak when larger.
+  (def- noise-floor ((p0 i64)) -> i64
+    (let ((pct (fx/ p0 20)))
+      (if (fx> pct 1048576) pct 1048576)))
+
+  ;; Classify peaks p0 p1 p2 (KiB-scaled deltas) at input sizes n0 < n1 < n2.
+  ;; Superlinear means the second slope is over 1.5 times the first.
+  (def growth-class ((n0 i64) (n1 i64) (n2 i64) (p0 i64) (p1 i64) (p2 i64)) -> sym
+    (cond
+      ((or (fx<= n0 0) (fx<= n1 n0) (fx<= n2 n1)) 'invalid)
+      ((or (fx<= p0 0) (fx<= p1 0) (fx<= p2 0)) 'invalid)
+      ((fx<= (fx- p2 p0) (noise-floor p0)) 'flat)
+      ((fx> (fx* 2 (fx* (fx/ (fx- p2 p1) 1024) (fx- n1 n0)))
+            (fx* 3 (fx* (fx/ (fx- p1 p0) 1024) (fx- n2 n1)))) 'superlinear)
+      (t 'linear)))
+
+  ;; Judge a growth class against the allowed one: "flat" (strict) or "linear".
+  (def growth-verdict ((cls sym) (allowed str)) -> GateVerdict
+    (cond
+      ((eq cls 'invalid) (bad-v "growth-invalid" "need three rising sizes with measured peaks"))
+      ((eq cls 'flat) (ok-v "growth-flat" "memory does not grow with input size"))
+      ((and (eq cls 'linear) (equal allowed "linear"))
+       (ok-v "growth-linear" "memory grows in line with input size"))
+      ((eq cls 'linear) (bad-v "growth-linear" "memory grows with input size, expected flat"))
+      (t (bad-v "growth-superlinear" "memory grows faster than input size"))))
+
+  ;; Return true when a metric is over its limit and also worse than before.
+  (def- worse-p ((base i64) (head i64) (limit i64)) -> bool
+    (and (fx> head limit) (fx> head base)))
+
+  ;; Describe a metric change.
+  (def- change-str ((what str) (base i64) (head i64) (limit i64)) -> str
+    (cat what " " (str base) " -> " (str head) " (limit " (str limit) ")"))
+
+  ;; Judge one function before and after a change (base 0 = new function).
+  ;; Old debt passes until someone makes it worse. Limits: 15 branches, loop depth 2, 150 lines.
+  (def complexity-verdict
+      ((cyc0 i64) (cyc1 i64) (loop0 i64) (loop1 i64) (loc0 i64) (loc1 i64)) -> GateVerdict
+    (cond
+      ((worse-p loop0 loop1 2) (bad-v "cx-loops" (change-str "loop depth" loop0 loop1 2)))
+      ((worse-p cyc0 cyc1 15) (bad-v "cx-branches" (change-str "branches" cyc0 cyc1 15)))
+      ((worse-p loc0 loc1 150) (bad-v "cx-lines" (change-str "lines" loc0 loc1 150)))
+      (t (ok-v "cx-ok" "within limits or not worse than before")))))

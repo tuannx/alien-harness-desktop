@@ -690,6 +690,18 @@ enum AlienHarnessADEntry {
       exit(0)
     }
 
+    if args.contains("--mcp-dev") {
+      let env = ProcessInfo.processInfo.environment
+      let ws = env[ADEDevTools.workspaceEnv] ?? workspace
+      ADEDevTools(kernel: AgulDesktopKernel(workspacePath: ws))
+        .runStdio(workspace: ws, readOnly: env[ADEDevTools.accessEnv] == "read")
+      exit(0)
+    }
+
+    if args.contains("--smoke-dev-tools") {
+      exit(DevToolsSmoke.run(workspace: workspace))
+    }
+
     if args.contains("--mcp") {
       let harness = explicitHarness ?? defaultHarness
       let (providers, runtimeCfg) = MainActor.assumeIsolated { () -> ([CatalogProvider], ADEProtocolRuntimeConfig) in

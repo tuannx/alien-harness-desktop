@@ -249,6 +249,11 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     return AgulConnectPlan(liveLlmEnabled: live, writable: writable, args: args)
   }
 
+  /// Ask the developer gate rules (dev_gate.aln). Nil means the kernel is down; callers must treat that as a failure.
+  func devGate(_ op: String, _ fields: [String: Any]) -> [String: Any]? {
+    call(fields.merging(["op": op]) { _, new in new })
+  }
+
   public func ggCheckCommand(
     command: String,
     allowTerminal: Bool,

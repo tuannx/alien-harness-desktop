@@ -408,8 +408,9 @@ public final class HarnessRpcClient {
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: harnessPath)
-    proc.arguments = args
-    var env = ProcessInfo.processInfo.environment
+    let dev = ADEDevTools.harnessAttachment(plan: args, workspace: workspacePath)
+    proc.arguments = args + dev.args
+    var env = ProcessInfo.processInfo.environment.merging(dev.env) { _, new in new }
     if enableLive && !effEnv.isEmpty {
       env[effEnv] = resolvedKey
     }
