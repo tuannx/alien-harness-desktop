@@ -533,7 +533,8 @@ public final class ADEDevTools: @unchecked Sendable {
     if !isDir.boolValue { target = (target as NSString).deletingLastPathComponent }
     if let top = try? git(["rev-parse", "--show-toplevel"], target) {
       let r = Self.real(top.trimmingCharacters(in: .whitespacesAndNewlines))
-      return r == ws || r.hasPrefix(ws + "/") ? r : target
+      // When the top is above the workspace, the workspace is the widest part we may use.
+      return r == ws || r.hasPrefix(ws + "/") ? r : ws
     }
     let kids = ((try? FileManager.default.contentsOfDirectory(atPath: target)) ?? []).sorted()
       .filter { FileManager.default.fileExists(atPath: "\(target)/\($0)/.git") }

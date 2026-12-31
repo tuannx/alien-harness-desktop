@@ -106,6 +106,17 @@ enum DevToolsSmoke {
       let f = (o["failures"] as? [[String: Any]])?.first
       return !e && !passed(o) && (f?["function"] as? String)?.contains("tangled") == true && (f?["rule"] as? String) == "cx-branches"
     }
+    // A workspace below the top of its repository: a file must not narrow the check to its own folder.
+    let inner = root + "/inner"
+    for d in ["one", "two"] { try? fm.createDirectory(atPath: inner + "/" + d, withIntermediateDirectories: true) }
+    write(inner + "/one/ok.c", "int fine(int x) { return x; }\n")
+    write(inner + "/two/bad.c", "int knot(int x) {\n\(branches)\n  return 0;\n}\n")
+    for path in ["one/ok.c", "one"] {
+      total += 1
+      let text = tools.call(name: "ade_complexity", args: ["path": path], workspace: inner)?.text ?? ""
+      if !text.contains("knot") || !text.contains("\"pass\":false") { failed += 1; print("[FAIL] dev-tools: \(path) in a subfolder workspace: \(text.prefix(300))") }
+    }
+    try? fm.removeItem(atPath: inner)
     check("the graph sees the edit", "ade_codegraph", ["action": "explore", "query": "tangled"]) { o, e in
       !e && ((o["matches"] as? [[String: Any]])?.first?["name"] as? String) == "tangled"
     }
