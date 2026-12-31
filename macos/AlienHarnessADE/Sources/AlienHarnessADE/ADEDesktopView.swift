@@ -19,6 +19,8 @@ public final class ADEViewModel {
   public var showFilterPopover = false
   public var showModePopover = false
   public var showModelPopover = false
+  public var renameSessionKey: String? = nil
+  public var renameDraftTitle: String = ""
   public var collapsedWorkspaces: Set<String> = []
   public var protocolSnippetTab = "Zed ACP"
   public var copiedNotice = ""
@@ -116,6 +118,29 @@ public struct ADEDesktopView: View {
     .sheet(isPresented: $vm.showModelsSheet) { modelsSettingsSheet }
     .sheet(isPresented: $vm.showImportSheet) { sessionImportSheet }
     .sheet(isPresented: $vm.showProtocolsSheet) { protocolsSheet }
+    .sheet(isPresented: Binding(
+      get: { vm.renameSessionKey != nil },
+      set: { if !$0 { vm.renameSessionKey = nil } }
+    )) {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("Rename Session").font(.headline)
+        TextField("Session title", text: $vm.renameDraftTitle)
+          .textFieldStyle(.roundedBorder)
+        HStack {
+          Spacer()
+          Button("Cancel") { vm.renameSessionKey = nil }
+          Button("Save") {
+            if let k = vm.renameSessionKey {
+              sessionStore.renameSession(uniqueKey: k, newTitle: vm.renameDraftTitle)
+            }
+            vm.renameSessionKey = nil
+          }
+          .buttonStyle(.borderedProminent)
+        }
+      }
+      .padding(18)
+      .frame(width: 340)
+    }
     .sheet(item: Binding(
       get: { client.pendingApproval },
       set: { client.pendingApproval = $0 }
@@ -670,6 +695,18 @@ public struct ADEDesktopView: View {
           .padding(.top, 14)
       }
 
+      VStack(alignment: .leading, spacing: 3) {
+        Text("Archived").font(.caption2).foregroundStyle(.secondary)
+        Picker("Archived", selection: $sessionStore.archiveFilter) {
+          Text("Hide Archived").tag("hide")
+          Text("All").tag("all")
+          Text("Archived Only").tag("only")
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+      }
+
       if !sessionStore.availableWorkspaces.isEmpty {
         VStack(alignment: .leading, spacing: 3) {
           Text("Workspace").font(.caption2).foregroundStyle(.secondary)
@@ -699,7 +736,7 @@ public struct ADEDesktopView: View {
 
       Text(sess.title)
         .font(.system(size: 12.5))
-        .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.86))
+        .foregroundStyle(sessionStore.isArchived(sess.uniqueKey) ? Color.secondary : (selected ? Color.primary : Color.primary.opacity(0.86)))
         .lineLimit(1)
 
       Spacer(minLength: 4)
@@ -750,6 +787,19 @@ public struct ADEDesktopView: View {
       Button(sess.pinned ? "Unpin Session" : "Pin Session") {
         sessionStore.togglePin(uniqueKey: sess.uniqueKey)
       }
+      Button("Rename...") {
+        vm.renameDraftTitle = sess.title
+        vm.renameSessionKey = sess.uniqueKey
+      }
+      Button("Fork Session") {
+        if let f = sessionStore.forkSession(uniqueKey: sess.uniqueKey) {
+          sessionStore.selectedSessionId = f.uniqueKey
+        }
+      }
+      Button(sessionStore.isArchived(sess.uniqueKey) ? "Unarchive" : "Archive") {
+        sessionStore.toggleArchive(uniqueKey: sess.uniqueKey)
+      }
+      Divider()
       Button("Switch Workspace...") {
         chooseWorkspaceFolder()
       }
@@ -1633,6 +1683,7 @@ public struct ADEDesktopView: View {
       let source = client.commands.isEmpty
         ? [
             ADECommandItem(name: "/graph", description: "Explore CodeGraph", source: "builtin"),
+            ADECommandItem(name: "/plan", description: "Switch to read-only Plan mode", source: "builtin"),
             ADECommandItem(name: "/goal", description: "Start bounded goal loop", source: "builtin"),
             ADECommandItem(name: "/map", description: "Repository structure map", source: "builtin"),
             ADECommandItem(name: "/compact", description: "Compact session context", source: "builtin"),
@@ -1785,6 +1836,27 @@ public struct ADEDesktopView: View {
             }
             .padding(8)
             .frame(width: 228)
+          }
+
+          if client.activeMode == "plan" {
+            Button {
+              client.activeMode = "act"
+              client.applyModeChange("act", apiKeyOverride: catalog.resolveApiKey(for: catalog.config.provider))
+            } label: {
+              HStack(spacing: 4) {
+                Text("Plan")
+                  .font(.system(size: 11, weight: .medium))
+                Image(systemName: "xmark")
+                  .font(.system(size: 8.5, weight: .semibold))
+              }
+              .foregroundStyle(Color(red: 0.65, green: 0.74, blue: 0.96))
+              .padding(.horizontal, 7)
+              .padding(.vertical, 3)
+              .background(Color(red: 0.36, green: 0.45, blue: 0.68).opacity(0.22))
+              .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Plan mode active — click to switch to Workspace Write")
           }
 
           Spacer()

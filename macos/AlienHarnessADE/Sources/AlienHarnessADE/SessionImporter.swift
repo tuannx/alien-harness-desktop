@@ -807,6 +807,15 @@ public enum SessionScanner {
   }
 }
 
+public struct SessionPrefs: Codable, Sendable {
+  public var customTitles: [String: String] = [:]
+  public var archivedKeys: [String] = []
+  public var pinnedKeys: [String] = []
+  public var forkedSessions: [ImportedSession] = []
+
+  public init() {}
+}
+
 @MainActor
 @Observable
 public final class SessionStore {
@@ -824,13 +833,86 @@ public final class SessionStore {
   public var timeRange: SessionTimeRange = .all
   public var selectedWorkspace: String = ""
   public var selectedStatus: String = "all"
+  public var archiveFilter: String = "hide" // "hide", "all", "only"
   public var pinnedOnly: Bool = false
+  public var prefs: SessionPrefs = SessionPrefs()
+  private let prefsUrl: URL
 
   public init() {
     let home = FileManager.default.homeDirectoryForCurrentUser.path
     self.sourceProgress = SessionSourceKind.allCases.map { src in
       SourceSyncProgress(source: src, sourcePath: src.defaultPath(home: home))
     }
+    let dir = URL(fileURLWithPath: home).appendingPathComponent(".config/alien-harness-desktop", isDirectory: true)
+    self.prefsUrl = dir.appendingPathComponent("session_prefs.json")
+    if let data = try? Data(contentsOf: prefsUrl),
+       let decoded = try? JSONDecoder().decode(SessionPrefs.self, from: data) {
+      self.prefs = decoded
+    }
+  }
+
+  public func savePrefs() {
+    let dir = prefsUrl.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? enc.encode(prefs) {
+      try? data.write(to: prefsUrl, options: .atomic)
+      try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: prefsUrl.path)
+    }
+  }
+
+  public func isArchived(_ uniqueKey: String) -> Bool {
+    prefs.archivedKeys.contains(uniqueKey)
+  }
+
+  public func renameSession(uniqueKey: String, newTitle: String) {
+    let clean = ADESecretMasker.mask(newTitle.trimmingCharacters(in: .whitespacesAndNewlines))
+    guard !clean.isEmpty else { return }
+    prefs.customTitles[uniqueKey] = clean
+    if let idx = sessions.firstIndex(where: { $0.uniqueKey == uniqueKey }) {
+      let s = sessions[idx]
+      sessions[idx] = ImportedSession(
+        id: s.id, title: clean, source: s.source, workspace: s.workspace,
+        model: s.model, status: s.status, pinned: s.pinned, lastActive: s.lastActive,
+        messageCount: s.messageCount, originPath: s.originPath, preview: s.preview
+      )
+    }
+    if let fIdx = prefs.forkedSessions.firstIndex(where: { $0.uniqueKey == uniqueKey }) {
+      let f = prefs.forkedSessions[fIdx]
+      prefs.forkedSessions[fIdx] = ImportedSession(
+        id: f.id, title: clean, source: f.source, workspace: f.workspace,
+        model: f.model, status: f.status, pinned: f.pinned, lastActive: f.lastActive,
+        messageCount: f.messageCount, originPath: f.originPath, preview: f.preview
+      )
+    }
+    savePrefs()
+  }
+
+  public func toggleArchive(uniqueKey: String) {
+    if let i = prefs.archivedKeys.firstIndex(of: uniqueKey) {
+      prefs.archivedKeys.remove(at: i)
+    } else {
+      prefs.archivedKeys.append(uniqueKey)
+    }
+    savePrefs()
+  }
+
+  @discardableResult
+  public func forkSession(uniqueKey: String) -> ImportedSession? {
+    guard let src = sessions.first(where: { $0.uniqueKey == uniqueKey }) else { return nil }
+    let forkId = "fork-\(UUID().uuidString.prefix(6).lowercased())"
+    let forkTitle = "\(src.title) (Fork)"
+    let forked = ImportedSession(
+      id: forkId, title: forkTitle, source: src.source, workspace: src.workspace,
+      model: src.model, status: "active", pinned: false, lastActive: Date(),
+      messageCount: src.messageCount, originPath: src.originPath, preview: src.preview
+    )
+    prefs.forkedSessions.insert(forked, at: 0)
+    sessions.insert(forked, at: 0)
+    sessions = SessionScanner.sortByLastActive(sessions)
+    savePrefs()
+    return forked
   }
 
   public var hasActiveFilters: Bool {
@@ -839,6 +921,7 @@ public final class SessionStore {
       || timeRange != .all
       || !selectedWorkspace.isEmpty
       || selectedStatus != "all"
+      || archiveFilter != "hide"
       || pinnedOnly
   }
 
@@ -863,6 +946,9 @@ public final class SessionStore {
     let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let cutoff = timeRange.cutoffDate()
     let matches = sessions.filter { s in
+      let arch = isArchived(s.uniqueKey)
+      if archiveFilter == "hide" && arch { return false }
+      if archiveFilter == "only" && !arch { return false }
       if let src = selectedSource, s.source != src { return false }
       if selectedStatus != "all", s.status != selectedStatus { return false }
       if pinnedOnly, !s.pinned { return false }
@@ -887,12 +973,19 @@ public final class SessionStore {
     timeRange = .all
     selectedWorkspace = ""
     selectedStatus = "all"
+    archiveFilter = "hide"
     pinnedOnly = false
   }
 
   public func togglePin(uniqueKey: String) {
     guard let idx = sessions.firstIndex(where: { $0.uniqueKey == uniqueKey }) else { return }
     sessions[idx].pinned.toggle()
+    if sessions[idx].pinned {
+      if !prefs.pinnedKeys.contains(uniqueKey) { prefs.pinnedKeys.append(uniqueKey) }
+    } else {
+      prefs.pinnedKeys.removeAll { $0 == uniqueKey }
+    }
+    savePrefs()
     sessions = SessionScanner.sortByLastActive(sessions)
   }
 
@@ -924,7 +1017,18 @@ public final class SessionStore {
 
       let scanResult = SessionScanner.scan(source: src, fixtureRoot: fixtureRoot)
       var imported = 0
-      for item in scanResult.sessions {
+      for rawItem in scanResult.sessions {
+        let key = rawItem.uniqueKey
+        let overrideTitle = (fixtureRoot == nil) ? prefs.customTitles[key] : nil
+        let isPin = (fixtureRoot == nil) ? (rawItem.pinned || prefs.pinnedKeys.contains(key)) : rawItem.pinned
+        let item = (overrideTitle != nil || isPin != rawItem.pinned)
+          ? ImportedSession(
+              id: rawItem.id, title: overrideTitle ?? rawItem.title, source: rawItem.source,
+              workspace: rawItem.workspace, model: rawItem.model, status: rawItem.status,
+              pinned: isPin, lastActive: rawItem.lastActive, messageCount: rawItem.messageCount,
+              originPath: rawItem.originPath, preview: rawItem.preview
+            )
+          : rawItem
         if let existing = merged[item.uniqueKey] {
           if item.lastActive >= existing.lastActive {
             merged[item.uniqueKey] = item
@@ -933,6 +1037,11 @@ public final class SessionStore {
         } else {
           merged[item.uniqueKey] = item
           imported += 1
+        }
+      }
+      if fixtureRoot == nil {
+        for f in prefs.forkedSessions where merged[f.uniqueKey] == nil {
+          merged[f.uniqueKey] = f
         }
       }
 

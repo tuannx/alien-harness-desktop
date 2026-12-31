@@ -458,6 +458,7 @@ public struct ADEToolCallListView: View {
   let toolCalls: [ADEToolCallStep]
   let expandedIds: Set<String>
   let onToggle: (String) -> Void
+  @State private var groupExpanded = false
 
   public init(toolCalls: [ADEToolCallStep], expandedIds: Set<String>, onToggle: @escaping (String) -> Void) {
     self.toolCalls = toolCalls
@@ -465,66 +466,91 @@ public struct ADEToolCallListView: View {
     self.onToggle = onToggle
   }
 
+  private var shouldFoldByDefault: Bool {
+    toolCalls.count >= 2 && !toolCalls.contains(where: { $0.status == "running" })
+  }
+
   public var body: some View {
     VStack(alignment: .leading, spacing: 3) {
-      ForEach(toolCalls) { step in
-        let expanded = expandedIds.contains(step.id)
-        VStack(alignment: .leading, spacing: 4) {
-          Button {
-            if !step.output.isEmpty {
-              onToggle(step.id)
-            }
-          } label: {
-            HStack(spacing: 7) {
-              Group {
-                if step.status == "running" {
-                  ProgressView().controlSize(.mini)
-                } else if step.status == "error" {
-                  Image(systemName: "xmark.circle").foregroundStyle(Color.red.opacity(0.85))
-                } else {
-                  Image(systemName: "checkmark.circle").foregroundStyle(Color.green.opacity(0.75))
+      if shouldFoldByDefault {
+        Button {
+          groupExpanded.toggle()
+        } label: {
+          HStack(spacing: 5) {
+            Text("Worked · \(toolCalls.count) steps")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+            Image(systemName: groupExpanded ? "chevron.down" : "chevron.right")
+              .font(.system(size: 9.5, weight: .medium))
+              .foregroundStyle(.tertiary)
+            Spacer()
+          }
+          .padding(.vertical, 2)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+
+      if !shouldFoldByDefault || groupExpanded {
+        ForEach(toolCalls) { step in
+          let expanded = expandedIds.contains(step.id)
+          VStack(alignment: .leading, spacing: 4) {
+            Button {
+              if !step.output.isEmpty {
+                onToggle(step.id)
+              }
+            } label: {
+              HStack(spacing: 7) {
+                Group {
+                  if step.status == "running" {
+                    ProgressView().controlSize(.mini)
+                  } else if step.status == "error" {
+                    Image(systemName: "xmark.circle").foregroundStyle(Color.red.opacity(0.85))
+                  } else {
+                    Image(systemName: "checkmark.circle").foregroundStyle(Color.green.opacity(0.75))
+                  }
+                }
+                .font(.system(size: 11))
+
+                Text(step.name)
+                  .font(.system(size: 12, weight: .medium, design: .monospaced))
+                  .foregroundStyle(.secondary)
+
+                if !step.argsSummary.isEmpty {
+                  Text(step.argsSummary)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                if !step.output.isEmpty {
+                  Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.tertiary)
                 }
               }
-              .font(.system(size: 11))
+              .padding(.horizontal, 2)
+              .padding(.vertical, 3)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-              Text(step.name)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
-
-              if !step.argsSummary.isEmpty {
-                Text(step.argsSummary)
+            if expanded && !step.output.isEmpty {
+              ScrollView(.horizontal, showsIndicators: false) {
+                Text(step.output)
                   .font(.system(size: 11.5, design: .monospaced))
-                  .foregroundStyle(.tertiary)
-                  .lineLimit(1)
+                  .foregroundStyle(.secondary)
+                  .textSelection(.enabled)
+                  .padding(10)
+                  .frame(maxWidth: .infinity, alignment: .leading)
               }
-
-              Spacer(minLength: 8)
-
-              if !step.output.isEmpty {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                  .font(.system(size: 9, weight: .medium))
-                  .foregroundStyle(.tertiary)
-              }
+              .frame(maxHeight: 200)
+              .background(Color.white.opacity(0.035))
+              .clipShape(RoundedRectangle(cornerRadius: 8))
+              .padding(.leading, 18)
             }
-            .padding(.horizontal, 2)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-
-          if expanded && !step.output.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-              Text(step.output)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxHeight: 200)
-            .background(Color.white.opacity(0.035))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .padding(.leading, 18)
           }
         }
       }
