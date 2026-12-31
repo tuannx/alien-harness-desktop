@@ -40,6 +40,7 @@ PLUGINS = [
     "model_registry",
     "session_sync",
     "protocol_gateway",
+    "grailguard",
 ]
 
 AGUL_MODS = [

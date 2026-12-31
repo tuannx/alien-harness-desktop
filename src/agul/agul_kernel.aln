@@ -8,6 +8,7 @@
   (import desktop_ir :as dir)
   (import rpc_runtime :as rr)
   (import protocol_router :as pr)
+  (import grailguard :as gg)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -34,14 +35,22 @@
   (def- json-str-list ((xs (list str))) -> str
     (json-str-list-loop xs t (strbuf-push-byte! (strbuf-new 256) 91)))
 
+  ;; Serialize a GrailGuard GuardVerdict to JSONL response format.
+  (def- verdict-json ((id str) (v gg/GuardVerdict)) -> str
+    (cat "{\"id\":" (js/json-quote-str id)
+         ",\"ok\":true,\"decision\":" (js/json-quote-str (str (gg/guardverdict-decision v)))
+         ",\"risk\":" (js/json-quote-str (str (gg/guardverdict-risk v)))
+         ",\"ruleId\":" (js/json-quote-str (gg/guardverdict-rule-id v))
+         ",\"reason\":" (js/json-quote-str (gg/guardverdict-reason v)) "}"))
+
   ;; Handle one decoded JSONL kernel op object.
   (def- (dispatch-op v) ((id str) (op str) (obj (map str v))) -> str
     (cond
       ((equal op "ping")
        (cat "{\"id\":" (js/json-quote-str id)
-            ",\"ok\":true,\"engine\":\"agul-desktop-pure-alien\",\"version\":\"0.3.0\"}"))
+            ",\"ok\":true,\"engine\":\"agul-desktop-pure-alien\",\"version\":\"0.4.0\"}"))
       ((equal op "plan_connect")
-       (let ((plan (rr/build-harness-argv
+       (let ((plan (rr/build-harness-argv-v2
                      (j-str obj "provider" "deepseek")
                      (j-str obj "model" "deepseek-flash")
                      (j-str obj "apiBase" "")
@@ -49,7 +58,12 @@
                      (j-str obj "apiKeyEnv" "")
                      (j-bool obj "hasKey" nil)
                      (j-str obj "mode" "plan")
-                     (j-str obj "workspace" "."))))
+                     (j-str obj "workspace" ".")
+                     (j-bool obj "allowBash" nil)
+                     (j-str obj "sandboxMode" "off")
+                     (j-bool obj "sandboxNetAllow" nil)
+                     (j-str obj "skillsDir" "")
+                     (j-bool obj "allowWebFetch" nil))))
          (cat "{\"id\":" (js/json-quote-str id)
               ",\"ok\":true,\"liveLlmEnabled\":" (if (rr/connectplan-live-llm plan) "true" "false")
               ",\"writable\":" (if (rr/connectplan-writable plan) "true" "false")
@@ -114,6 +128,32 @@
               ",\"ok\":true,\"acpVersion\":" (str acp-v)
               ",\"mcpVersion\":" (js/json-quote-str mcp-v)
               ",\"loopbackOk\":" (if bind-ok "true" "false") "}")))
+      ((equal op "gg_check_command")
+       (verdict-json id (gg/gg-check-command
+                          (j-str obj "command" "")
+                          (j-bool obj "allowTerminal" t)
+                          (j-bool obj "sandboxActive" nil))))
+      ((equal op "gg_vet_skill")
+       (verdict-json id (gg/gg-vet-skill
+                          (j-str obj "skillId" "")
+                          (j-str obj "sourceUrl" "")
+                          (j-str obj "body" "")
+                          (j-bool obj "autoInstall" nil))))
+      ((equal op "gg_scan_text")
+       (verdict-json id (gg/gg-scan-text (j-str obj "text" ""))))
+      ((equal op "gg_plan_sandbox")
+       (let ((pl (gg/gg-plan-sandbox
+                   (j-str obj "backend" "alien-k8s")
+                   (j-str obj "systemName" "ade-sandbox")
+                   (j-str obj "workspace" "")
+                   (j-str obj "profile" "lean")
+                   (j-bool obj "writable" nil)
+                   (j-bool obj "netAllow" nil))))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"allowed\":" (if (gg/sandboxcmdplan-ok pl) "true" "false")
+              ",\"backend\":" (js/json-quote-str (str (gg/sandboxcmdplan-backend pl)))
+              ",\"argv\":" (json-str-list (gg/sandboxcmdplan-argv pl))
+              ",\"reason\":" (js/json-quote-str (gg/sandboxcmdplan-reason pl)) "}")))
       (t
        (cat "{\"id\":" (js/json-quote-str id)
             ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
@@ -137,24 +177,36 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 9 kernel JSONL ops in-process.
+  ;; Verify all 13 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
-          (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\"}"))
+          (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
           (r3 (handle-kernel-line "{\"id\":\"3\",\"op\":\"route_prompt\",\"prompt\":\"/goal audit cache\",\"liveLlmEnabled\":true,\"workspace\":\".\",\"goalRound\":1,\"goalMaxRounds\":8}"))
           (r4 (handle-kernel-line "{\"id\":\"4\",\"op\":\"classify_event\",\"eventType\":\"message_start\"}"))
           (r5 (handle-kernel-line "{\"id\":\"5\",\"op\":\"solve_layout\",\"width\":1280,\"leftWidth\":276,\"rightWidth\":316,\"showLeft\":true,\"showRight\":true}"))
           (r6 (handle-kernel-line "{\"id\":\"6\",\"op\":\"mask_secrets\",\"text\":\"k=sk-1234567890\"}"))
           (r7 (handle-kernel-line "{\"id\":\"7\",\"op\":\"usage_calc\",\"inputTokens\":200,\"cacheReadTokens\":800}"))
           (r8 (handle-kernel-line "{\"id\":\"8\",\"op\":\"protocol_plan\",\"prompt\":\"/cost\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":true,\"workspace\":\".\"}"))
-          (r9 (handle-kernel-line "{\"id\":\"9\",\"op\":\"protocol_check\",\"acpVersion\":1,\"mcpVersion\":\"2025-03-26\",\"host\":\"127.0.0.1\",\"port\":7341}")))
+          (r9 (handle-kernel-line "{\"id\":\"9\",\"op\":\"protocol_check\",\"acpVersion\":1,\"mcpVersion\":\"2025-03-26\",\"host\":\"127.0.0.1\",\"port\":7341}"))
+          (r10 (handle-kernel-line "{\"id\":\"10\",\"op\":\"gg_check_command\",\"command\":\"rm -rf /\",\"allowTerminal\":true,\"sandboxActive\":true}"))
+          (r11 (handle-kernel-line "{\"id\":\"11\",\"op\":\"gg_vet_skill\",\"skillId\":\"agent-reach\",\"sourceUrl\":\"https://github.com/Panniantong/Agent-Reach\",\"body\":\"Read-only web skill\",\"autoInstall\":true}"))
+          (r12 (handle-kernel-line "{\"id\":\"12\",\"op\":\"gg_scan_text\",\"text\":\"api=sk-1234567890\"}"))
+          (r13 (handle-kernel-line "{\"id\":\"13\",\"op\":\"gg_plan_sandbox\",\"backend\":\"alien-k8s\",\"systemName\":\"ade-sandbox\",\"workspace\":\"/tmp/ws\",\"profile\":\"lean\",\"writable\":false,\"netAllow\":false}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
+           (fx>= (string-find r2 "--allow-bash" 0) 0)
+           (fx>= (string-find r2 "--sandbox" 0) 0)
+           (fx>= (string-find r2 "--skills-dir" 0) 0)
+           (fx>= (string-find r2 "--allow-web-fetch" 0) 0)
            (fx>= (string-find r3 "\"send-live-goal\"" 0) 0)
            (fx>= (string-find r4 "\"assistant-start\"" 0) 0)
            (fx>= (string-find r5 "\"centerWidth\":678" 0) 0)
            (fx>= (string-find r6 "[REDACTED]" 0) 0)
            (fx>= (string-find r7 "\"cacheHitPct\":80" 0) 0)
            (fx>= (string-find r8 "\"send-local-slash\"" 0) 0)
-           (fx>= (string-find r9 "\"loopbackOk\":true" 0) 0)))))
+           (fx>= (string-find r9 "\"loopbackOk\":true" 0) 0)
+           (fx>= (string-find r10 "\"gg-blocked-cmd\"" 0) 0)
+           (fx>= (string-find r11 "\"gg-skill-verified\"" 0) 0)
+           (fx>= (string-find r12 "\"gg-secret-leak\"" 0) 0)
+           (fx>= (string-find r13 "\"allowed\":true" 0) 0)))))

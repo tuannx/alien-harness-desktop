@@ -68,6 +68,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
   private let runtimeConfigProvider: @Sendable () -> ADEProtocolRuntimeConfig
   private let sessionSnapshotProvider: @Sendable () -> [ImportedSession]
   private let liveBridge: ADELiveControlBridge?
+  private let governanceBridge: ADEGovernanceBridge?
   public let agulKernel: AgulDesktopKernel
 
   public init(
@@ -79,7 +80,8 @@ public final class DualProtocolRouter: @unchecked Sendable {
     agulKernel: AgulDesktopKernel? = nil,
     runtimeConfigProvider: (@Sendable () -> ADEProtocolRuntimeConfig)? = nil,
     sessionSnapshotProvider: @escaping @Sendable () -> [ImportedSession] = { [] },
-    liveBridge: ADELiveControlBridge? = nil
+    liveBridge: ADELiveControlBridge? = nil,
+    governanceBridge: ADEGovernanceBridge? = nil
   ) {
     self.harnessPath = harnessPath
     self._workspacePath = workspacePath
@@ -88,6 +90,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
     self.defaultModel = defaultModel
     self.agulKernel = agulKernel ?? AgulDesktopKernel(workspacePath: workspacePath)
     self.liveBridge = liveBridge
+    self.governanceBridge = governanceBridge
     self.runtimeConfigProvider = runtimeConfigProvider ?? {
       let envVar = defaultProvider == "deepseek" ? "DEEPSEEK_API_KEY" : "\(defaultProvider.uppercased())_API_KEY"
       return ADEProtocolRuntimeConfig(
@@ -528,6 +531,60 @@ public final class DualProtocolRouter: @unchecked Sendable {
         "busy": false,
         "messages": [] as [Any],
       ]), false)
+    case "ade_grailguard_check":
+      let kind = ((args["kind"] as? String) ?? "command").lowercased()
+      let content = (args["content"] as? String) ?? ""
+      let allowTerm = (args["allowTerminal"] as? Bool) ?? true
+      let sbActive = (args["sandboxActive"] as? Bool) ?? true
+      if kind == "text" {
+        let v = agulKernel.ggScanText(text: content)
+        return (jsonString(["decision": v.decision, "risk": v.risk, "ruleId": v.ruleId, "reason": v.reason]), v.decision == "deny")
+      } else if kind == "skill" {
+        let sid = (args["skillId"] as? String) ?? "unknown"
+        let src = (args["sourceUrl"] as? String) ?? ""
+        let v = agulKernel.ggVetSkill(skillId: sid, sourceUrl: src, body: content, autoInstall: true)
+        return (jsonString(["decision": v.decision, "risk": v.risk, "ruleId": v.ruleId, "reason": v.reason]), v.decision == "deny")
+      } else {
+        if let g = governanceBridge, args["allowTerminal"] == nil && args["sandboxActive"] == nil {
+          return (g.checkCommand(content), false)
+        }
+        let v = agulKernel.ggCheckCommand(command: content, allowTerminal: allowTerm, sandboxActive: sbActive)
+        return (jsonString(["decision": v.decision, "risk": v.risk, "ruleId": v.ruleId, "reason": v.reason]), v.decision == "deny")
+      }
+    case "ade_skills_manage":
+      let action = ((args["action"] as? String) ?? "list").lowercased()
+      let query = (args["query"] as? String) ?? ""
+      let skillId = (args["skillId"] as? String) ?? ""
+      let sourceUrl = (args["sourceUrl"] as? String) ?? "builtin"
+      let body = (args["body"] as? String) ?? ""
+      if let g = governanceBridge {
+        return (g.skillsManage(action, query, skillId, sourceUrl, body), false)
+      }
+      if action == "vet" || action == "install" {
+        let v = agulKernel.ggVetSkill(skillId: skillId, sourceUrl: sourceUrl, body: body, autoInstall: true)
+        return (jsonString(["ok": v.decision == "allow", "decision": v.decision, "risk": v.risk, "ruleId": v.ruleId, "reason": v.reason]), v.decision == "deny")
+      }
+      let names = RuntimeGovernanceStore.curatedCatalog.map { ["id": $0.id, "name": $0.name, "sourceUrl": $0.sourceUrl] }
+      return (jsonString(["ok": true, "skills": names]), false)
+    case "ade_sandbox_status":
+      let ws = (args["workspace"] as? String) ?? workspacePath
+      let writable = (args["writable"] as? Bool) ?? false
+      if let g = governanceBridge {
+        return (g.sandboxStatus(ws, writable), false)
+      }
+      let pl = agulKernel.ggPlanSandbox(backend: "alien-k8s", systemName: "ade-sandbox", workspace: ws, profile: "lean", writable: writable, netAllow: false)
+      return (jsonString(["ok": pl.allowed, "backend": pl.backend, "argv": pl.argv, "reason": pl.reason]), !pl.allowed)
+    case "ade_run_terminal":
+      let cmd = ((args["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let ws = (args["workspace"] as? String) ?? workspacePath
+      guard !cmd.isEmpty else {
+        return (jsonString(["ok": false, "error": "Missing required argument: command"]), true)
+      }
+      if let g = governanceBridge {
+        return (g.runTerminal(cmd, ws), false)
+      }
+      let v = agulKernel.ggCheckCommand(command: cmd, allowTerminal: true, sandboxActive: true)
+      return (jsonString(["ok": false, "decision": v.decision, "ruleId": v.ruleId, "reason": "Live governance bridge unavailable; check only: \(v.reason)"]), v.decision == "deny")
     default:
       return ("Unknown tool: \(name)", true)
     }
@@ -763,6 +820,59 @@ public final class DualProtocolRouter: @unchecked Sendable {
         "properties": [
           "limit": ["type": "integer"],
         ],
+      ],
+    ],
+    [
+      "name": "ade_grailguard_check",
+      "description": "Run Pure-Alien GrailGuard fail-closed security check on a shell command, skill manifest, or arbitrary text.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "kind": ["type": "string", "description": "command | skill | text"],
+          "content": ["type": "string"],
+          "skillId": ["type": "string"],
+          "sourceUrl": ["type": "string"],
+          "allowTerminal": ["type": "boolean"],
+          "sandboxActive": ["type": "boolean"],
+        ],
+        "required": ["content"],
+      ],
+    ],
+    [
+      "name": "ade_skills_manage",
+      "description": "List, search, vet, or install curated/GitHub skills (including agent-reach) gated by GrailGuard.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": ["type": "string", "description": "list | search | install | vet"],
+          "query": ["type": "string"],
+          "skillId": ["type": "string"],
+          "sourceUrl": ["type": "string"],
+          "body": ["type": "string"],
+        ],
+      ],
+    ],
+    [
+      "name": "ade_sandbox_status",
+      "description": "Inspect alien-k8s VM sandbox status and validated sandbox mount plan via GrailGuard.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "workspace": ["type": "string"],
+          "writable": ["type": "boolean"],
+        ],
+      ],
+    ],
+    [
+      "name": "ade_run_terminal",
+      "description": "Run a GrailGuard-checked terminal command inside alien-k8s VM (when running) or OS Seatbelt sandbox.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "command": ["type": "string"],
+          "workspace": ["type": "string"],
+        ],
+        "required": ["command"],
       ],
     ],
     ]

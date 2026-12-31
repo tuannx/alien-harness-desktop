@@ -14,6 +14,7 @@ public final class ADEViewModel {
   public var showProtocolsSheet = false
   public var showTouchCanvas = false
   public var activeMainPanel = "conversation"
+  public var pluginsTab = "skills"
   public var showSidebarSearch = false
   public var showFilterPopover = false
   public var showModePopover = false
@@ -47,19 +48,22 @@ public struct ADEDesktopView: View {
   @Bindable var catalog: ModelCatalogStore
   @Bindable var sessionStore: SessionStore
   @Bindable var protocols: ProtocolServerManager
+  @Bindable var governance: RuntimeGovernanceStore
 
   public init(
     client: HarnessRpcClient,
     vm: ADEViewModel,
     catalog: ModelCatalogStore,
     sessionStore: SessionStore,
-    protocols: ProtocolServerManager
+    protocols: ProtocolServerManager,
+    governance: RuntimeGovernanceStore
   ) {
     self.client = client
     self.vm = vm
     self.catalog = catalog
     self.sessionStore = sessionStore
     self.protocols = protocols
+    self.governance = governance
   }
 
   private let sidebarBg = Color(red: 0.128, green: 0.138, blue: 0.160)
@@ -927,22 +931,16 @@ public struct ADEDesktopView: View {
 
   private var pluginsMainPanel: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 14) {
+      VStack(alignment: .leading, spacing: 16) {
         HStack {
           VStack(alignment: .leading, spacing: 2) {
-            Text("Plugins & Extensions")
+            Text("Plugins, Skills & GrailGuard")
               .font(.title3.weight(.semibold))
-            Text("Manage built-in ADE plugins and local protocol gateways.")
+            Text("Safe skills (GrailGuard-vetted), terminal policy, and alien-k8s VM sandbox.")
               .font(.caption)
               .foregroundStyle(.secondary)
           }
           Spacer()
-          Button("Open ACP / MCP Servers") {
-            vm.copiedNotice = ""
-            vm.showProtocolsSheet = true
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
           Button("Back to Chat") {
             vm.activeMainPanel = "conversation"
           }
@@ -950,47 +948,355 @@ public struct ADEDesktopView: View {
           .controlSize(.small)
         }
 
-        VStack(spacing: 0) {
-          ForEach(Array(client.plugins.enumerated()), id: \.element.id) { idx, plugin in
-            HStack(spacing: 12) {
-              Image(systemName: "puzzlepiece.extension")
-                .font(.system(size: 14))
-                .foregroundStyle(plugin.enabled ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary)
-                .frame(width: 24)
-              VStack(alignment: .leading, spacing: 2) {
-                Text(plugin.title)
-                  .font(.system(size: 13.5, weight: .medium))
-                Text("\(plugin.slot) · \(plugin.tier)\(plugin.core ? " · core" : "")")
-                  .font(.caption2)
+        Picker("Plugins Tab", selection: $vm.pluginsTab) {
+          Text("Skills (\(governance.installedSkills.count))").tag("skills")
+          Text("GrailGuard & Sandbox").tag("sandbox")
+          Text("Extensions").tag("extensions")
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .frame(maxWidth: 400)
+
+        if vm.pluginsTab == "skills" {
+          skillsSectionView
+        } else if vm.pluginsTab == "sandbox" {
+          grailGuardSandboxSectionView
+        } else {
+          extensionsSectionView
+        }
+      }
+      .frame(maxWidth: 740, alignment: .leading)
+      .padding(.horizontal, 28)
+      .padding(.vertical, 24)
+      .frame(maxWidth: .infinity, alignment: .center)
+    }
+  }
+
+  private func syncPolicyToHarness() {
+    governance.savePolicy()
+    client.applyPolicyAndReconnect(
+      allowBash: governance.policy.allowTerminal,
+      sandboxMode: governance.effectiveHarnessSandboxMode,
+      sandboxNetAllow: governance.policy.sandboxNetAllow,
+      skillsDir: governance.skillsDirectoryPath,
+      allowWebFetch: governance.policy.allowWebFetch,
+      apiKeyOverride: catalog.resolveApiKey(for: catalog.config.provider)
+    )
+  }
+
+  private var skillsSectionView: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 20) {
+          Toggle("Auto-search skills", isOn: $governance.policy.autoSearchSkills)
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .font(.caption)
+            .onChange(of: governance.policy.autoSearchSkills) { _, _ in governance.savePolicy() }
+
+          Toggle("Auto-install safe skills (GrailGuard-vetted)", isOn: $governance.policy.autoInstallSafeSkills)
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .font(.caption)
+            .onChange(of: governance.policy.autoInstallSafeSkills) { _, _ in governance.savePolicy() }
+          Spacer()
+        }
+
+        HStack(spacing: 8) {
+          TextField("Search skills in catalog or GitHub (e.g. agent-reach)...", text: $governance.skillSearchQuery)
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.small)
+            .onSubmit {
+              Task { await governance.searchSkills(query: governance.skillSearchQuery, includeRemote: true) }
+            }
+          Button(governance.isSearchingSkills ? "Searching..." : "Search") {
+            Task { await governance.searchSkills(query: governance.skillSearchQuery, includeRemote: true) }
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .disabled(governance.isSearchingSkills)
+        }
+
+        if !governance.skillNotice.isEmpty {
+          Text(governance.skillNotice)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .padding(14)
+      .background(Color.white.opacity(0.035))
+      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+
+      Text("Installed Skills")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+
+      VStack(spacing: 0) {
+        ForEach(Array(governance.installedSkills.enumerated()), id: \.element.id) { idx, sk in
+          HStack(spacing: 10) {
+            Image(systemName: "checkmark.shield")
+              .font(.system(size: 13))
+              .foregroundStyle(Color.green.opacity(0.85))
+              .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+              HStack(spacing: 6) {
+                Text(sk.id).font(.system(size: 13, weight: .medium, design: .monospaced))
+                Text(sk.verifiedRule)
+                  .font(.system(size: 9.5, design: .monospaced))
                   .foregroundStyle(.secondary)
+                  .padding(.horizontal, 5)
+                  .padding(.vertical, 1)
+                  .background(Color.white.opacity(0.06))
+                  .clipShape(Capsule())
+              }
+              Text(sk.description)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer()
+            Button("Use") {
+              vm.draftPrompt = "/skill:\(sk.id) "
+              vm.activeMainPanel = "conversation"
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button {
+              governance.removeSkill(id: sk.id)
+            } label: {
+              Image(systemName: "trash")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 9)
+          if idx < governance.installedSkills.count - 1 {
+            Rectangle().fill(hairlineColor).frame(height: 1)
+          }
+        }
+      }
+      .background(Color.white.opacity(0.035))
+      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+
+      if !governance.searchResults.isEmpty {
+        Text("Catalog & Search Results")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+          ForEach(Array(governance.searchResults.enumerated()), id: \.element.id) { idx, item in
+            let isInst = governance.installedSkills.contains { $0.id == item.id }
+            HStack(spacing: 10) {
+              Image(systemName: item.builtin ? "star.circle" : "globe")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .frame(width: 20)
+              VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).font(.system(size: 13, weight: .medium))
+                Text(item.description).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
               }
               Spacer()
-              Toggle("", isOn: Binding(
-                get: { plugin.enabled },
-                set: { _ in client.togglePlugin(id: plugin.id) }
-              ))
-              .labelsHidden()
-              .disabled(plugin.core && plugin.enabled)
-              .controlSize(.small)
+              Button(isInst ? "Installed" : "Vet & Install") {
+                _ = governance.installSkill(
+                  id: item.id,
+                  name: item.name,
+                  description: item.description,
+                  sourceUrl: item.sourceUrl,
+                  body: item.body,
+                  allowAskOverride: true
+                )
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+              .disabled(isInst)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            if idx < client.plugins.count - 1 {
+            .padding(.vertical, 9)
+            if idx < governance.searchResults.count - 1 {
               Rectangle().fill(hairlineColor).frame(height: 1)
             }
           }
         }
         .background(Color.white.opacity(0.035))
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-          RoundedRectangle(cornerRadius: 12)
-            .stroke(hairlineColor, lineWidth: 1)
-        )
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
       }
-      .frame(maxWidth: 740, alignment: .leading)
-      .padding(.horizontal, 28)
-      .padding(.vertical, 24)
-      .frame(maxWidth: .infinity, alignment: .center)
+    }
+  }
+
+  private var grailGuardSandboxSectionView: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Label("GrailGuard Active", systemImage: "shield.checkered")
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(governance.policy.grailGuardEnabled ? Color.green : Color.orange)
+          Spacer()
+          Text("Pure-Alien --caps none · fail-closed")
+            .font(.system(.caption2, design: .monospaced))
+            .foregroundStyle(.secondary)
+        }
+        Divider().opacity(0.3)
+        HStack(spacing: 18) {
+          Toggle("Allow Terminal", isOn: $governance.policy.allowTerminal)
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .font(.caption)
+            .onChange(of: governance.policy.allowTerminal) { _, _ in syncPolicyToHarness() }
+          Toggle("Allow Web Fetch", isOn: $governance.policy.allowWebFetch)
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .font(.caption)
+            .onChange(of: governance.policy.allowWebFetch) { _, _ in syncPolicyToHarness() }
+          Toggle("Sandbox Network", isOn: $governance.policy.sandboxNetAllow)
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .font(.caption)
+            .onChange(of: governance.policy.sandboxNetAllow) { _, _ in syncPolicyToHarness() }
+        }
+        HStack(spacing: 10) {
+          Text("Sandbox Backend").font(.caption).foregroundStyle(.secondary)
+          Picker("Backend", selection: $governance.policy.sandboxBackend) {
+            Text("alien-k8s VM").tag("alien-k8s")
+            Text("OS Seatbelt").tag("seatbelt")
+            Text("Off").tag("off")
+          }
+          .labelsHidden()
+          .pickerStyle(.segmented)
+          .frame(width: 280)
+          .onChange(of: governance.policy.sandboxBackend) { _, _ in syncPolicyToHarness() }
+          Spacer()
+        }
+      }
+      .padding(14)
+      .background(Color.white.opacity(0.035))
+      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Label("alien-k8s Sandbox VM", systemImage: "shippingbox")
+            .font(.callout.weight(.semibold))
+          Spacer()
+          Button("Refresh") {
+            Task { await governance.probeAlienK8s() }
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+          .disabled(governance.alienK8sStatus.isBusy)
+          Button("Boot VM") {
+            Task {
+              let r = await governance.bootAlienK8sSandbox(workspace: client.workspacePath, writable: false)
+              client.terminalLines.append("[alien-k8s] \(r.message)")
+            }
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.mini)
+          .disabled(!governance.alienK8sStatus.installed || governance.alienK8sStatus.isBusy)
+        }
+        Text("system: \(governance.policy.alienK8sSystem) · profile: \(governance.policy.alienK8sProfile) · VZ: \(governance.alienK8sStatus.vzSupported ? "supported" : "unavailable") · running: \(governance.alienK8sStatus.runningSystems.count)")
+          .font(.system(.caption2, design: .monospaced))
+          .foregroundStyle(.secondary)
+        Text(governance.alienK8sStatus.detail)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+      }
+      .padding(14)
+      .background(Color.white.opacity(0.035))
+      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+
+      Text("Recent GrailGuard Audit")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+
+      VStack(spacing: 0) {
+        if governance.auditLog.isEmpty {
+          Text("No GrailGuard events recorded yet.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+          ForEach(Array(governance.auditLog.prefix(15).enumerated()), id: \.element.id) { idx, ev in
+            HStack(spacing: 8) {
+              Text(ev.decision.uppercased())
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(ev.decision == "deny" ? .red : (ev.decision == "ask" ? .orange : .green))
+                .frame(width: 44, alignment: .leading)
+              Text(ev.ruleId)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 140, alignment: .leading)
+              Text(ev.target)
+                .font(.system(.caption2, design: .monospaced))
+                .lineLimit(1)
+              Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            if idx < min(governance.auditLog.count, 15) - 1 {
+              Rectangle().fill(hairlineColor).frame(height: 1)
+            }
+          }
+        }
+      }
+      .background(Color.white.opacity(0.035))
+      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+    }
+  }
+
+  private var extensionsSectionView: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        Text("Built-in ADE plugins and local protocol gateways.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        Spacer()
+        Button("Open ACP / MCP Servers") {
+          vm.copiedNotice = ""
+          vm.showProtocolsSheet = true
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+      }
+      VStack(spacing: 0) {
+        ForEach(Array(client.plugins.enumerated()), id: \.element.id) { idx, plugin in
+          HStack(spacing: 12) {
+            Image(systemName: "puzzlepiece.extension")
+              .font(.system(size: 14))
+              .foregroundStyle(plugin.enabled ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary)
+              .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(plugin.title)
+                .font(.system(size: 13.5, weight: .medium))
+              Text("\(plugin.slot) · \(plugin.tier)\(plugin.core ? " · core" : "")")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Toggle("", isOn: Binding(
+              get: { plugin.enabled },
+              set: { _ in client.togglePlugin(id: plugin.id) }
+            ))
+            .labelsHidden()
+            .disabled(plugin.core && plugin.enabled)
+            .controlSize(.small)
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 10)
+          if idx < client.plugins.count - 1 {
+            Rectangle().fill(hairlineColor).frame(height: 1)
+          }
+        }
+      }
+      .background(Color.white.opacity(0.035))
+      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
     }
   }
 
@@ -1005,6 +1311,9 @@ public struct ADEDesktopView: View {
         detailRow("Mode", modeDisplayLabel(client.activeMode))
         detailRow("Model", "\(client.provider)/\(client.modelId)")
         detailRow("AGUL Kernel", client.agulKernel.isPureAlienActive ? "pure-alien" : "fallback")
+        detailRow("GrailGuard", governance.policy.grailGuardEnabled ? "active" : "off")
+        detailRow("Sandbox", governance.policy.sandboxBackend)
+        detailRow("Skills", "\(governance.installedSkills.count) installed")
         detailRow("Messages", "\(client.messages.count)")
         detailRow("Tokens", "in \(client.totalInputTokens) · out \(client.totalOutputTokens) · cache \(client.totalCacheReadTokens)")
         detailRow("Cache Hit", "\(client.cacheHitPct)%")
@@ -1508,6 +1817,38 @@ public struct ADEDesktopView: View {
               }
             }
           case "Terminal":
+            HStack(spacing: 6) {
+              TextField("Run command in sandbox...", text: $governance.terminalCommandDraft)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.mini)
+                .font(.system(.caption2, design: .monospaced))
+                .onSubmit {
+                  let cmd = governance.terminalCommandDraft
+                  guard !cmd.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                  governance.terminalCommandDraft = ""
+                  client.terminalLines.append("$ \(cmd)")
+                  Task {
+                    let r = await governance.executeGuardedCommand(cmd, workspace: client.workspacePath)
+                    client.terminalLines.append("[\(r.backend) · \(r.verdict.ruleId)]")
+                    client.terminalLines.append(r.output)
+                  }
+                }
+              Button("Run") {
+                let cmd = governance.terminalCommandDraft
+                guard !cmd.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                governance.terminalCommandDraft = ""
+                client.terminalLines.append("$ \(cmd)")
+                Task {
+                  let r = await governance.executeGuardedCommand(cmd, workspace: client.workspacePath)
+                  client.terminalLines.append("[\(r.backend) · \(r.verdict.ruleId)]")
+                  client.terminalLines.append(r.output)
+                }
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+              .disabled(governance.isRunningCommand)
+            }
+            .padding(.bottom, 4)
             ForEach(Array(client.terminalLines.enumerated()), id: \.offset) { _, line in
               Text(line)
                 .font(.system(.caption2, design: .monospaced))
@@ -1981,7 +2322,7 @@ public struct ADEDesktopView: View {
           }
           Text("HTTP: http://127.0.0.1:\(protocols.mcpPort)/mcp").font(.system(.caption, design: .monospaced))
           Text("Stdio: --mcp --workspace <dir>").font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-          Text("10 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
+          Text("14 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }

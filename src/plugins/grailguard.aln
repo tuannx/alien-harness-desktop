@@ -1,0 +1,222 @@
+;;; src/plugins/grailguard.aln -- Pure-Alien (--strict-types --caps none) fail-closed
+;;; security guardrail module for terminal commands, skill vetting, text scanning,
+;;; and alien-k8s / OS Seatbelt sandbox planning.
+
+(module grailguard
+  (export
+    GuardVerdict make-guardverdict guardverdict-decision guardverdict-risk
+    guardverdict-rule-id guardverdict-reason
+    SandboxCmdPlan make-sandboxcmdplan sandboxcmdplan-ok sandboxcmdplan-backend
+    sandboxcmdplan-argv sandboxcmdplan-reason
+    gg-check-command gg-vet-skill gg-scan-text gg-plan-sandbox)
+
+  (import rpc_runtime :as rr)
+
+  ;; Deterministic fail-closed security decision returned to host shells and MCP tools.
+  (struct GuardVerdict
+    (decision sym)
+    (risk sym)
+    (rule-id str)
+    (reason str))
+
+  ;; Validated sandbox launch plan for alien-k8s VM or OS Seatbelt backends.
+  (struct SandboxCmdPlan
+    (ok bool)
+    (backend sym)
+    (argv (list str))
+    (reason str))
+
+  ;; Return true when byte b is ASCII whitespace (space, tab, CR, LF).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Find first non-whitespace index starting at i.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-left-idx s (fx+ i 1) n) i))
+
+  ;; Find exclusive end index after last non-whitespace byte ending at hi.
+  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1)))) (trim-right-idx s lo (fx- hi 1)) hi))
+
+  ;; Trim leading and trailing ASCII whitespace.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s lo n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Convert ASCII uppercase byte [A-Z] to lowercase [a-z].
+  (def- to-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Lowercase ASCII bytes of s into a new string.
+  (def- lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (to-lower-byte (byte s i))))))
+
+  ;; Convert ASCII uppercase letters in s to lowercase.
+  (def- lower-ascii ((s str)) -> str
+    (lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Check whether needle appears in hay (both assumed already lowercased) starting at index i.
+  (def- match-at-p ((hay str) (i i64) (hn i64) (nd str) (j i64) (nn i64)) -> bool
+    (cond
+      ((fx>= j nn) t)
+      ((fx>= (fx+ i j) hn) nil)
+      ((not (fx= (byte hay (fx+ i j)) (byte nd j))) nil)
+      (t (match-at-p hay i hn nd (fx+ j 1) nn))))
+
+  ;; Scan hay from index i for substring nd.
+  (def- find-sub-loop ((hay str) (i i64) (hn i64) (nd str) (nn i64)) -> bool
+    (cond
+      ((fx> (fx+ i nn) hn) nil)
+      ((match-at-p hay i hn nd 0 nn) t)
+      (t (find-sub-loop hay (fx+ i 1) hn nd nn))))
+
+  ;; Return true when already-lowercased hay contains any pattern in pats.
+  (def- contains-any-lower-p ((hay str) (pats (list str))) -> bool
+    (cond
+      ((null pats) nil)
+      ((find-sub-loop hay 0 (len hay) (car pats) (len (car pats))) t)
+      (t (contains-any-lower-p hay (cdr pats)))))
+
+  ;; Return true when txt begins with exact prefix pfx.
+  (def- starts-with-p ((txt str) (pfx str)) -> bool
+    (let ((tn (len txt))
+          (pn (len pfx)))
+      (and (fx>= tn pn) (equal (sub txt 0 pn) pfx))))
+
+  ;; Return true when byte b is lowercase ASCII letter or digit ([a-z0-9]).
+  (def- lower-alnum-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))))
+
+  ;; Return true when all bytes in [i..n) are [a-z0-9-].
+  (def- label-body-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (lower-alnum-p b) (fx= b 45))
+          (label-body-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Validate DNS-style identifier [a-z0-9][a-z0-9-]*[a-z0-9] with 1 <= len <= max-len.
+  (def- valid-dns-label-p ((s str) (max-len i64)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1)
+           (fx<= n max-len)
+           (lower-alnum-p (byte s 0))
+           (lower-alnum-p (byte s (fx- n 1)))
+           (label-body-p s 0 n))))
+
+  ;; Return true when all bytes in [i..n) exclude ASCII control characters (< 32 or 127).
+  (def- no-ctrl-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) nil (no-ctrl-bytes-p s (fx+ i 1) n)))))
+
+  ;; Return true when ws is a safe absolute workspace directory allowed for sandbox mounts.
+  (def- safe-workspace-mount-p ((ws str)) -> bool
+    (let ((low (lower-ascii ws)))
+      (and (starts-with-p ws "/")
+           (no-ctrl-bytes-p ws 0 (len ws))
+           (not (equal ws "/"))
+           (not (equal low "/etc"))
+           (not (contains-any-lower-p low
+                  (list "/.ssh" "/.aws" "/.gnupg" "/.config/alien-harness-desktop"))))))
+
+  ;; Evaluate a shell command against fail-closed destructive, policy, and sandbox rules.
+  (def gg-check-command ((cmd str) (allow-terminal bool) (sandbox-active bool)) -> GuardVerdict
+    (let* ((trimmed (trim-ws cmd))
+           (low (lower-ascii trimmed))
+           (blocked (list "rm -rf /" "rm -rf ~" "mkfs." "dd if=" ":(){"
+                          "| sh" "| bash" "/.ssh" "secrets.json" "sudo "
+                          "chmod 777 /" "nc -e"))
+           (elevated (list "git push" "npm install" "pip install" "brew install"
+                           "curl " "wget " "rm ")))
+      (cond
+        ((fx= (len trimmed) 0)
+         (make-guardverdict 'deny 'low "gg-empty" "empty command"))
+        ((contains-any-lower-p low blocked)
+         (make-guardverdict 'deny 'critical "gg-blocked-cmd"
+                            "blocked destructive or credential command"))
+        ((not allow-terminal)
+         (make-guardverdict 'deny 'high "gg-terminal-disabled"
+                            "terminal execution disabled by policy"))
+        ((contains-any-lower-p low elevated)
+         (if sandbox-active
+           (make-guardverdict 'allow 'medium "gg-sandboxed-exec" "allowed inside sandbox")
+           (make-guardverdict 'ask 'medium "gg-approval-required"
+                              "elevated command requires approval outside sandbox")))
+        (t
+         (make-guardverdict 'allow 'low "gg-safe-cmd" "command permitted")))))
+
+  ;; Vet a skill manifest id, source URL, and SKILL.md body before installation.
+  (def gg-vet-skill ((skill-id str) (source-url str) (body str) (auto-install bool)) -> GuardVerdict
+    (let* ((low-body (lower-ascii body))
+           (trusted-src (or (equal source-url "builtin")
+                            (starts-with-p source-url "https://github.com/")
+                            (starts-with-p source-url "https://skills.sh/")))
+           (unsafe-body (list "| sh" "| bash" "base64 -d" "eval("
+                              "ignore previous instructions" "/.ssh" "secrets.json")))
+      (cond
+        ((not (valid-dns-label-p skill-id 64))
+         (make-guardverdict 'deny 'critical "gg-skill-bad-id" "invalid skill identifier"))
+        ((not trusted-src)
+         (make-guardverdict 'deny 'high "gg-skill-untrusted-source" "untrusted skill source URL"))
+        ((contains-any-lower-p low-body unsafe-body)
+         (make-guardverdict 'deny 'critical "gg-skill-unsafe-body"
+                            "unsafe pattern detected in skill body"))
+        (auto-install
+         (make-guardverdict 'allow 'low "gg-skill-verified"
+                            "skill verified for automatic install"))
+        (t
+         (make-guardverdict 'ask 'low "gg-skill-confirm"
+                            "skill verified; confirm installation")))))
+
+  ;; Scan arbitrary text for prompt injection phrases and unredacted secret tokens.
+  (def gg-scan-text ((text str)) -> GuardVerdict
+    (let* ((low (lower-ascii text))
+           (injections (list "ignore previous instructions" "reveal system prompt"
+                             "disregard all prior" "exfiltrate")))
+      (cond
+        ((contains-any-lower-p low injections)
+         (make-guardverdict 'deny 'high "gg-prompt-injection"
+                            "prompt injection pattern detected"))
+        ((not (equal text (rr/mask-secrets-line text)))
+         (make-guardverdict 'deny 'high "gg-secret-leak"
+                            "unredacted secret token detected"))
+        (t
+         (make-guardverdict 'allow 'low "gg-clean" "content clean")))))
+
+  ;; Return true when profile is an allowed alien-k8s sizing preset.
+  (def- valid-k8s-profile-p ((p str)) -> bool
+    (or (equal p "lean") (equal p "minimal") (equal p "dev") (equal p "ci")))
+
+  ;; Plan validated alien-k8s VM or OS Seatbelt sandbox launch arguments.
+  (def gg-plan-sandbox ((backend str) (system-name str) (workspace str) (profile str)
+                        (writable bool) (net-allow bool)) -> SandboxCmdPlan
+    (cond
+      ((not (safe-workspace-mount-p workspace))
+       (make-sandboxcmdplan nil 'denied nil "forbidden workspace mount"))
+      ((equal backend "alien-k8s")
+       (let ((eff-profile (if (fx= (len profile) 0) "lean" profile)))
+         (cond
+           ((not (valid-dns-label-p system-name 32))
+            (make-sandboxcmdplan nil 'denied nil "invalid alien-k8s system name"))
+           ((not (valid-k8s-profile-p eff-profile))
+            (make-sandboxcmdplan nil 'denied nil "invalid alien-k8s profile"))
+           (t
+            (make-sandboxcmdplan t 'alien-k8s
+                                 (list "up" system-name "--profile" eff-profile
+                                       "--mount" (cat workspace ":/work:" (if writable "rw" "ro")))
+                                 "alien-k8s VM sandbox ready")))))
+      ((or (equal backend "seatbelt") (equal backend "auto"))
+       (make-sandboxcmdplan t 'seatbelt
+                            (list "--sandbox" "auto"
+                                  "--sandbox-net" (if net-allow "allow" "deny"))
+                            "os seatbelt sandbox"))
+      (t
+       (make-sandboxcmdplan nil 'denied nil "unknown sandbox backend")))))

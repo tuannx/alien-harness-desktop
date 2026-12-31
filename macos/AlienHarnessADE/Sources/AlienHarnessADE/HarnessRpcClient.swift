@@ -227,6 +227,11 @@ public final class HarnessRpcClient {
   public var activeMode: String = "plan"
   public var permissionPreset: String = "plan"
   public var agentPreset: String = "architect"
+  public var allowBash: Bool = true
+  public var sandboxMode: String = "auto"
+  public var sandboxNetAllow: Bool = false
+  public var skillsDir: String = ""
+  public var allowWebFetch: Bool = true
   public var invalidEventCount: Int = 0
   public var lastError: String = ""
   public var totalCostUsd: Double = 0.0
@@ -247,6 +252,8 @@ public final class HarnessRpcClient {
     ADEPluginItem(id: "goal", title: "Goal Round Driver", slot: "right", core: false, tier: "write", enabled: true, contract: "goal-driver"),
     ADEPluginItem(id: "team", title: "Agent Team Lanes", slot: "bottom", core: false, tier: "read", enabled: true, contract: "agent-team"),
     ADEPluginItem(id: "terminal", title: "Terminal Host", slot: "bottom", core: false, tier: "exec", enabled: true, contract: "terminal-host"),
+    ADEPluginItem(id: "alien-k8s", title: "alien-k8s Sandbox", slot: "bottom", core: false, tier: "exec", enabled: true, contract: "alien-k8s-sandbox"),
+    ADEPluginItem(id: "grailguard", title: "GrailGuard Policy", slot: "modal", core: true, tier: "exec", enabled: true, contract: "grailguard-policy"),
     ADEPluginItem(id: "approval", title: "Approval Guard", slot: "modal", core: true, tier: "exec", enabled: true, contract: "approval-guard"),
   ]
   public var commands: [ADECommandItem] = []
@@ -324,7 +331,12 @@ public final class HarnessRpcClient {
     apiDialect: String? = nil,
     apiKeyEnv: String? = nil,
     apiKeyOverride: String? = nil,
-    mode: String? = nil
+    mode: String? = nil,
+    allowBash: Bool? = nil,
+    sandboxMode: String? = nil,
+    sandboxNetAllow: Bool? = nil,
+    skillsDir: String? = nil,
+    allowWebFetch: Bool? = nil
   ) {
     disconnect()
     guard FileManager.default.isExecutableFile(atPath: harnessPath) else {
@@ -337,6 +349,11 @@ public final class HarnessRpcClient {
     let effDialect = apiDialect ?? self.apiDialect
     let effEnv = apiKeyEnv ?? self.apiKeyEnv
     let effMode = mode ?? self.activeMode
+    let effAllowBash = allowBash ?? self.allowBash
+    let effSandboxMode = sandboxMode ?? self.sandboxMode
+    let effSandboxNet = sandboxNetAllow ?? self.sandboxNetAllow
+    let effSkillsDir = skillsDir ?? self.skillsDir
+    let effWebFetch = allowWebFetch ?? self.allowWebFetch
     let resolvedKey = Self.effectiveKey(provider: effProvider, apiKeyEnv: effEnv, override: apiKeyOverride)
     let plan = agulKernel.planConnect(
       provider: effProvider,
@@ -346,7 +363,12 @@ public final class HarnessRpcClient {
       apiKeyEnv: effEnv,
       hasKey: !resolvedKey.isEmpty,
       mode: effMode,
-      workspace: workspacePath
+      workspace: workspacePath,
+      allowBash: effAllowBash,
+      sandboxMode: effSandboxMode,
+      sandboxNetAllow: effSandboxNet,
+      skillsDir: effSkillsDir,
+      allowWebFetch: effWebFetch
     )
     let enableLive = plan.liveLlmEnabled
 
@@ -356,6 +378,11 @@ public final class HarnessRpcClient {
     self.apiDialect = effDialect
     self.apiKeyEnv = effEnv
     self.activeMode = effMode
+    self.allowBash = effAllowBash
+    self.sandboxMode = effSandboxMode
+    self.sandboxNetAllow = effSandboxNet
+    self.skillsDir = effSkillsDir
+    self.allowWebFetch = effWebFetch
     self.lastHarnessPath = harnessPath
     self.lastApiKeyOverride = resolvedKey.isEmpty ? nil : resolvedKey
     self.liveLlmEnabled = enableLive
@@ -485,6 +512,44 @@ public final class HarnessRpcClient {
     self.apiKeyEnv = apiKeyEnv
     if connected {
       sendCommand(type: "set_model", extra: ["provider": provider, "modelId": model])
+    }
+  }
+
+  public func applyPolicyAndReconnect(
+    allowBash: Bool,
+    sandboxMode: String,
+    sandboxNetAllow: Bool,
+    skillsDir: String,
+    allowWebFetch: Bool,
+    apiKeyOverride: String? = nil
+  ) {
+    let changed =
+      allowBash != self.allowBash
+      || sandboxMode != self.sandboxMode
+      || sandboxNetAllow != self.sandboxNetAllow
+      || skillsDir != self.skillsDir
+      || allowWebFetch != self.allowWebFetch
+    self.allowBash = allowBash
+    self.sandboxMode = sandboxMode
+    self.sandboxNetAllow = sandboxNetAllow
+    self.skillsDir = skillsDir
+    self.allowWebFetch = allowWebFetch
+    if changed, let h = lastHarnessPath {
+      connect(
+        harnessPath: h,
+        provider: self.provider,
+        model: self.modelId,
+        apiBase: self.apiBase,
+        apiDialect: self.apiDialect,
+        apiKeyEnv: self.apiKeyEnv,
+        apiKeyOverride: apiKeyOverride ?? self.lastApiKeyOverride,
+        mode: self.activeMode,
+        allowBash: allowBash,
+        sandboxMode: sandboxMode,
+        sandboxNetAllow: sandboxNetAllow,
+        skillsDir: skillsDir,
+        allowWebFetch: allowWebFetch
+      )
     }
   }
 

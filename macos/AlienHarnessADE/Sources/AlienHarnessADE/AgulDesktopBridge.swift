@@ -27,6 +27,20 @@ public struct AgulProtocolPromptPlan: Sendable {
   public let args: [String]
 }
 
+public struct AgulGuardVerdict: Sendable {
+  public let decision: String
+  public let risk: String
+  public let ruleId: String
+  public let reason: String
+}
+
+public struct AgulSandboxPlan: Sendable {
+  public let allowed: Bool
+  public let backend: String
+  public let argv: [String]
+  public let reason: String
+}
+
 /// Thread-safe client for the persistent Pure-Alien AGUL Desktop JSONL kernel
 /// (`alien-harness-desktop --serve-kernel`). Uses synchronous line I/O under NSLock
 /// so there is no readabilityHandler EOF spin-loop.
@@ -188,7 +202,12 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     apiKeyEnv: String,
     hasKey: Bool,
     mode: String,
-    workspace: String
+    workspace: String,
+    allowBash: Bool = false,
+    sandboxMode: String = "off",
+    sandboxNetAllow: Bool = false,
+    skillsDir: String = "",
+    allowWebFetch: Bool = false
   ) -> AgulConnectPlan {
     if let resp = call([
       "op": "plan_connect",
@@ -200,6 +219,11 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       "hasKey": hasKey,
       "mode": mode,
       "workspace": workspace,
+      "allowBash": allowBash,
+      "sandboxMode": sandboxMode,
+      "sandboxNetAllow": sandboxNetAllow,
+      "skillsDir": skillsDir,
+      "allowWebFetch": allowWebFetch,
     ]),
        let live = resp["liveLlmEnabled"] as? Bool,
        let writable = resp["writable"] as? Bool,
@@ -215,8 +239,96 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       if !apiKeyEnv.isEmpty { args.append(contentsOf: ["--api-key-env", apiKeyEnv]) }
       args.append("--live-llm")
     }
-    if writable { args.append(contentsOf: ["--allow-write", "--allow-bash"]) }
+    if writable { args.append("--allow-write") }
+    if writable || allowBash { args.append("--allow-bash") }
+    if sandboxMode == "auto" || sandboxMode == "strict" {
+      args.append(contentsOf: ["--sandbox", sandboxMode, "--sandbox-net", sandboxNetAllow ? "allow" : "deny"])
+    }
+    if !skillsDir.isEmpty { args.append(contentsOf: ["--skills-dir", skillsDir]) }
+    if allowWebFetch { args.append("--allow-web-fetch") }
     return AgulConnectPlan(liveLlmEnabled: live, writable: writable, args: args)
+  }
+
+  public func ggCheckCommand(
+    command: String,
+    allowTerminal: Bool,
+    sandboxActive: Bool
+  ) -> AgulGuardVerdict {
+    if let resp = call([
+      "op": "gg_check_command",
+      "command": command,
+      "allowTerminal": allowTerminal,
+      "sandboxActive": sandboxActive,
+    ]),
+       let decision = resp["decision"] as? String,
+       let risk = resp["risk"] as? String,
+       let ruleId = resp["ruleId"] as? String,
+       let reason = resp["reason"] as? String {
+      return AgulGuardVerdict(decision: decision, risk: risk, ruleId: ruleId, reason: reason)
+    }
+    return AgulGuardVerdict(decision: "deny", risk: "critical", ruleId: "gg-kernel-offline", reason: "grailguard kernel unavailable (fail-closed)")
+  }
+
+  public func ggVetSkill(
+    skillId: String,
+    sourceUrl: String,
+    body: String,
+    autoInstall: Bool
+  ) -> AgulGuardVerdict {
+    if let resp = call([
+      "op": "gg_vet_skill",
+      "skillId": skillId,
+      "sourceUrl": sourceUrl,
+      "body": body,
+      "autoInstall": autoInstall,
+    ]),
+       let decision = resp["decision"] as? String,
+       let risk = resp["risk"] as? String,
+       let ruleId = resp["ruleId"] as? String,
+       let reason = resp["reason"] as? String {
+      return AgulGuardVerdict(decision: decision, risk: risk, ruleId: ruleId, reason: reason)
+    }
+    return AgulGuardVerdict(decision: "deny", risk: "critical", ruleId: "gg-kernel-offline", reason: "grailguard kernel unavailable (fail-closed)")
+  }
+
+  public func ggScanText(text: String) -> AgulGuardVerdict {
+    if let resp = call([
+      "op": "gg_scan_text",
+      "text": text,
+    ]),
+       let decision = resp["decision"] as? String,
+       let risk = resp["risk"] as? String,
+       let ruleId = resp["ruleId"] as? String,
+       let reason = resp["reason"] as? String {
+      return AgulGuardVerdict(decision: decision, risk: risk, ruleId: ruleId, reason: reason)
+    }
+    return AgulGuardVerdict(decision: "deny", risk: "critical", ruleId: "gg-kernel-offline", reason: "grailguard kernel unavailable (fail-closed)")
+  }
+
+  public func ggPlanSandbox(
+    backend: String,
+    systemName: String,
+    workspace: String,
+    profile: String,
+    writable: Bool,
+    netAllow: Bool
+  ) -> AgulSandboxPlan {
+    if let resp = call([
+      "op": "gg_plan_sandbox",
+      "backend": backend,
+      "systemName": systemName,
+      "workspace": workspace,
+      "profile": profile,
+      "writable": writable,
+      "netAllow": netAllow,
+    ]),
+       let allowed = resp["allowed"] as? Bool,
+       let be = resp["backend"] as? String,
+       let argv = resp["argv"] as? [String],
+       let reason = resp["reason"] as? String {
+      return AgulSandboxPlan(allowed: allowed, backend: be, argv: argv, reason: reason)
+    }
+    return AgulSandboxPlan(allowed: false, backend: "denied", argv: [], reason: "grailguard kernel unavailable (fail-closed)")
   }
 
   public func routePrompt(

@@ -8,7 +8,7 @@
     PromptRoute make-promptroute promptroute-action promptroute-message promptroute-objective
     UsageStats make-usagestats usagestats-in-tok usagestats-out-tok
     usagestats-cache-read usagestats-cost-micro usagestats-cache-hit-pct
-    writable-mode-p local-slash-cmd-p build-harness-argv
+    writable-mode-p local-slash-cmd-p build-harness-argv build-harness-argv-v2
     route-user-prompt compute-cache-hit-pct accumulate-usage mask-secrets-line)
 
   ;; Planned alien-harness --mode rpc launch configuration.
@@ -90,11 +90,13 @@
   (def- append-flag-if ((args (list str)) (flag str) (val str)) -> (list str)
     (if (fx> (len val) 0) (append args (list flag val)) args))
 
-  ;; Build exact fail-closed alien-harness --mode rpc argv.
+  ;; Build fail-closed alien-harness --mode rpc argv with bash, sandbox, skills-dir, and web-fetch options.
   ;; CRITICAL: Never emit --api-base or --api-key-env when live-llm is false,
   ;; because alien-harness treats either flag as implicitly enabling --live-llm.
-  (def build-harness-argv ((provider str) (model str) (api-base str) (api-dialect str)
-                           (api-key-env str) (has-key bool) (mode str) (workspace str))
+  (def build-harness-argv-v2 ((provider str) (model str) (api-base str) (api-dialect str)
+                              (api-key-env str) (has-key bool) (mode str) (workspace str)
+                              (allow-bash bool) (sandbox-mode str) (sandbox-net-allow bool)
+                              (skills-dir str) (allow-web-fetch bool))
       -> ConnectPlan
     (let* ((enable-live (or has-key (equal provider "ollama")))
            (writable (writable-mode-p mode))
@@ -108,10 +110,23 @@
                                                 "--api-key-env" api-key-env)
                                 (list "--live-llm"))
                         base-args))
-           (final-args (if writable
-                         (append live-args (list "--allow-write" "--allow-bash"))
-                         live-args)))
+           (w-args (if writable (append live-args (list "--allow-write")) live-args))
+           (b-args (if (or writable allow-bash) (append w-args (list "--allow-bash")) w-args))
+           (sb-on (or (equal sandbox-mode "auto") (equal sandbox-mode "strict")))
+           (sb-args (if sb-on
+                      (append b-args (list "--sandbox" sandbox-mode
+                                           "--sandbox-net" (if sandbox-net-allow "allow" "deny")))
+                      b-args))
+           (sk-args (append-flag-if sb-args "--skills-dir" skills-dir))
+           (final-args (if allow-web-fetch (append sk-args (list "--allow-web-fetch")) sk-args)))
       (make-connectplan enable-live writable final-args)))
+
+  ;; Backward-compatible wrapper delegating to build-harness-argv-v2 with safe baseline defaults.
+  (def build-harness-argv ((provider str) (model str) (api-base str) (api-dialect str)
+                           (api-key-env str) (has-key bool) (mode str) (workspace str))
+      -> ConnectPlan
+    (build-harness-argv-v2 provider model api-base api-dialect api-key-env has-key mode workspace
+                           nil "off" nil "" nil))
 
   ;; Build structured non-slash prompt text for live Goal Mode turns.
   (def- format-goal-prompt ((objective str) (workspace str) (goal-round i64) (goal-max i64)) -> str

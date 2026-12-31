@@ -140,8 +140,36 @@
        (assert-true (equal (rr/mask-secrets-line "sk") "sk") "mask-eof-sk")
        (assert-true (equal (rr/mask-secrets-line "ghp") "ghp") "mask-eof-ghp")))
 
+;; Test build-harness-argv-v2 bash, sandbox, skills-dir, and web-fetch flags.
+(def- test-build-argv-v2 () -> bool !io
+  (let* ((p-all (rr/build-harness-argv-v2 "deepseek" "deepseek-flash" "https://api.deepseek.com"
+                                          "openai" "DEEPSEEK_API_KEY" nil "plan" "/ws"
+                                          t "auto" nil "/skills" t))
+         (p-strict (rr/build-harness-argv-v2 "deepseek" "deepseek-flash" ""
+                                             "openai" "" t "review" "/ws"
+                                             nil "strict" t "" nil))
+         (p-off (rr/build-harness-argv-v2 "deepseek" "deepseek-flash" ""
+                                          "openai" "" nil "plan" "/ws"
+                                          nil "off" t "" nil)))
+    (and (assert-true (not (rr/connectplan-live-llm p-all)) "v2-no-key-not-live")
+         (assert-true (not (has-arg? (rr/connectplan-args p-all) "--api-base")) "v2-no-api-base")
+         (assert-true (not (has-arg? (rr/connectplan-args p-all) "--allow-write")) "v2-plan-no-write")
+         (assert-true (has-arg? (rr/connectplan-args p-all) "--allow-bash") "v2-allow-bash")
+         (assert-true (has-arg? (rr/connectplan-args p-all) "--sandbox") "v2-sandbox-auto")
+         (assert-true (has-arg? (rr/connectplan-args p-all) "deny") "v2-sandbox-net-deny")
+         (assert-true (has-arg? (rr/connectplan-args p-all) "--skills-dir") "v2-skills-dir")
+         (assert-true (has-arg? (rr/connectplan-args p-all) "/skills") "v2-skills-val")
+         (assert-true (has-arg? (rr/connectplan-args p-all) "--allow-web-fetch") "v2-web-fetch")
+         (assert-true (has-arg? (rr/connectplan-args p-strict) "strict") "v2-sandbox-strict")
+         (assert-true (has-arg? (rr/connectplan-args p-strict) "allow") "v2-sandbox-net-allow")
+         (assert-true (not (has-arg? (rr/connectplan-args p-strict) "--allow-bash")) "v2-strict-no-bash")
+         (assert-true (not (has-arg? (rr/connectplan-args p-strict) "--skills-dir")) "v2-strict-no-skills")
+         (assert-true (not (has-arg? (rr/connectplan-args p-strict) "--allow-web-fetch")) "v2-strict-no-wf")
+         (assert-true (not (has-arg? (rr/connectplan-args p-off) "--sandbox")) "v2-off-no-sandbox"))))
+
 ;; Run all rpc_runtime tests.
 (def xa-cli-main () -> i64 !io
-  (if (and (test-modes-and-slashes) (test-build-argv) (test-route-prompt) (test-usage) (test-mask))
+  (if (and (test-modes-and-slashes) (test-build-argv) (test-build-argv-v2)
+           (test-route-prompt) (test-usage) (test-mask))
     (progn (print "[PASS] rpc_runtime_test: all assertions passed") 0)
     (progn (print "[FAIL] rpc_runtime_test") 1)))
