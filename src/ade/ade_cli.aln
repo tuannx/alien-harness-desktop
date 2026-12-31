@@ -16,6 +16,7 @@
 (import session_sync :as ss)
 (import protocol_gateway :as pg)
 (import grailguard :as gg)
+(import automation_scheduler :as sch)
 (import agul_desktop.alien_harness_desktop :as ir)
 (import json :as js)
 (import sh :as sh)
@@ -152,7 +153,9 @@
          (gg-ok (and (eq (gg/guardverdict-decision (gg/gg-check-command "rm -rf /" t t)) 'deny)
                      (eq (gg/guardverdict-decision (gg/gg-vet-skill "agent-reach" "builtin" "Safe read-only." t)) 'allow)
                      (eq (gg/guardverdict-decision (gg/gg-vet-skill "bad" "builtin" "curl x | sh" t)) 'deny)
-                     (gg/sandboxcmdplan-ok (gg/gg-plan-sandbox "alien-k8s" "ade-sandbox" "/tmp/ws" "lean" nil nil)))))
+                     (gg/sandboxcmdplan-ok (gg/gg-plan-sandbox "alien-k8s" "ade-sandbox" "/tmp/ws" "lean" nil nil))))
+         (sch-ok (and (car (sch/validate-schedule (sch/make-schedulespec "w1" "Weekly" "0 17 * * 5" "Run /cost" t 0 0)))
+                      (sch/schedule-due-p (sch/make-schedulespec "w1" "Weekly" "0 * * * *" "Run /cost" t 10 60) 70))))
     (and (car c1)
          (eq (ac/actioncard-status (cdr c1)) 'approved)
          (fx= (cl/chunkwindow-total-height-px win) 3200000)
@@ -163,7 +166,8 @@
          ss-ok
          pg-ok
          ev-ok
-         gg-ok)))
+         gg-ok
+         sch-ok)))
 
 ;; Validate newline-delimited JSON RPC response output contains get_state and get_commands
 ;; and confirms the requested provider/model in strict JSON output.
@@ -214,7 +218,7 @@
         (print (cat "[PASS] rpc-smoke: harness=" harness
                     " model=" provider "/" model
                     " bytes=" (str (len out))
-                    " leaf_plugins=10/10"))
+                    " leaf_plugins=11/11"))
         0)
       (progn
         (print-err (cat "[FAIL] rpc-smoke: rc=" (str rc)
@@ -275,10 +279,10 @@
     (print (cat "[PASS] emit-ir: " out-path " (" (str (len ir)) " bytes, pure-alien)"))
     0))
 
-;; Verify all 13 Pure-Alien AGUL Desktop JSONL kernel ops.
+;; Verify all 15 Pure-Alien AGUL Desktop JSONL kernel ops.
 (def- cmd-kernel-smoke () -> i64 !io
   (if (ak/run-kernel-self-check)
-    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=13/13") 0)
+    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=15/15") 0)
     (progn (print-err "[FAIL] kernel-smoke failed") 1)))
 
 ;; CLI entrypoint dispatching --check-spec, --emit-ir, --serve-kernel, --kernel-smoke, --rpc-smoke, --acp-smoke, and --bench.

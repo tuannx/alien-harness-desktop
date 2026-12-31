@@ -41,6 +41,7 @@ PLUGINS = [
     "session_sync",
     "protocol_gateway",
     "grailguard",
+    "automation_scheduler",
 ]
 
 AGUL_MODS = [

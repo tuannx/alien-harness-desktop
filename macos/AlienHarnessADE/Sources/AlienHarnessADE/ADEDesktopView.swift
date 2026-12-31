@@ -49,6 +49,7 @@ public struct ADEDesktopView: View {
   @Bindable var sessionStore: SessionStore
   @Bindable var protocols: ProtocolServerManager
   @Bindable var governance: RuntimeGovernanceStore
+  @Bindable var automation: AutomationStore
 
   public init(
     client: HarnessRpcClient,
@@ -56,7 +57,8 @@ public struct ADEDesktopView: View {
     catalog: ModelCatalogStore,
     sessionStore: SessionStore,
     protocols: ProtocolServerManager,
-    governance: RuntimeGovernanceStore
+    governance: RuntimeGovernanceStore,
+    automation: AutomationStore
   ) {
     self.client = client
     self.vm = vm
@@ -64,6 +66,7 @@ public struct ADEDesktopView: View {
     self.sessionStore = sessionStore
     self.protocols = protocols
     self.governance = governance
+    self.automation = automation
   }
 
   private let sidebarBg = Color(red: 0.128, green: 0.138, blue: 0.160)
@@ -292,7 +295,7 @@ public struct ADEDesktopView: View {
       .padding(.horizontal, 12)
       .padding(.bottom, 10)
 
-      // Primary nav entries (Plugins, Sync & Import)
+      // Primary nav entries (Plugins, Automation, Sync & Import)
       VStack(spacing: 2) {
         sidebarNavRow(
           icon: "puzzlepiece.extension",
@@ -302,6 +305,16 @@ public struct ADEDesktopView: View {
           spinning: false
         ) {
           vm.activeMainPanel = (vm.activeMainPanel == "plugins" ? "conversation" : "plugins")
+        }
+
+        sidebarNavRow(
+          icon: "clock",
+          label: "Automation",
+          active: vm.activeMainPanel == "automation",
+          trailingText: automation.tasks.filter(\.enabled).isEmpty ? nil : "\(automation.tasks.filter(\.enabled).count)",
+          spinning: false
+        ) {
+          vm.activeMainPanel = (vm.activeMainPanel == "automation" ? "conversation" : "automation")
         }
 
         sidebarNavRow(
@@ -749,6 +762,7 @@ public struct ADEDesktopView: View {
     let wsName = URL(fileURLWithPath: client.workspacePath).lastPathComponent
     let headerTitle: String = {
       if vm.activeMainPanel == "plugins" { return "Plugins & Extensions" }
+      if vm.activeMainPanel == "automation" { return "Automation" }
       if let active = sessionStore.selectedSession { return active.title }
       return wsName
     }()
@@ -871,6 +885,8 @@ public struct ADEDesktopView: View {
 
       if vm.activeMainPanel == "plugins" {
         pluginsMainPanel
+      } else if vm.activeMainPanel == "automation" {
+        automationMainPanel
       } else if vm.showTouchCanvas {
         AlienHarnessADETouchRootView(store: vm.touchStore)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -926,6 +942,128 @@ public struct ADEDesktopView: View {
           .padding(.bottom, 16)
           .frame(maxWidth: .infinity, alignment: .center)
       }
+    }
+  }
+
+  private var automationMainPanel: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Automation")
+              .font(.title3.weight(.semibold))
+            Text("Recurring scheduled tasks validated by GrailGuard before execution.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          Button("Back to Chat") {
+            vm.activeMainPanel = "conversation"
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 8) {
+            TextField("Task title (e.g. Daily repo audit)", text: $automation.draftTitle)
+              .textFieldStyle(.roundedBorder)
+              .controlSize(.small)
+            TextField("0 17 * * 5", text: $automation.draftCron)
+              .textFieldStyle(.roundedBorder)
+              .controlSize(.small)
+              .font(.system(.caption, design: .monospaced))
+              .frame(width: 130)
+          }
+          HStack(spacing: 8) {
+            TextField("Prompt to execute on schedule...", text: $automation.draftPrompt)
+              .textFieldStyle(.roundedBorder)
+              .controlSize(.small)
+            Button("Add") {
+              let r = automation.createTask(
+                title: automation.draftTitle,
+                cron: automation.draftCron,
+                prompt: automation.draftPrompt,
+                intervalSec: automation.draftIntervalSec,
+                enabled: false
+              )
+              if r.ok {
+                automation.draftTitle = ""
+                automation.draftPrompt = ""
+              }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+          }
+          if !automation.notice.isEmpty {
+            Text(automation.notice)
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+
+        VStack(spacing: 0) {
+          ForEach(Array(automation.tasks.enumerated()), id: \.element.id) { idx, task in
+            HStack(spacing: 12) {
+              Image(systemName: "calendar.badge.clock")
+                .font(.system(size: 14))
+                .foregroundStyle(task.enabled ? Color.green.opacity(0.85) : Color.secondary)
+                .frame(width: 22)
+              VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                  Text(task.title).font(.system(size: 13.5, weight: .medium))
+                  Text(task.cron)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(Capsule())
+                }
+                Text(task.prompt)
+                  .font(.caption2)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+              }
+              Spacer()
+              Button("Run") {
+                automation.runNow(id: task.id)
+                vm.activeMainPanel = "conversation"
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.mini)
+              Toggle("", isOn: Binding(
+                get: { task.enabled },
+                set: { _ in _ = automation.toggleTask(id: task.id) }
+              ))
+              .labelsHidden()
+              .controlSize(.mini)
+              Button {
+                _ = automation.deleteTask(id: task.id)
+              } label: {
+                Image(systemName: "trash").font(.caption2).foregroundStyle(.secondary)
+              }
+              .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            if idx < automation.tasks.count - 1 {
+              Rectangle().fill(hairlineColor).frame(height: 1)
+            }
+          }
+        }
+        .background(Color.white.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
+      }
+      .frame(maxWidth: 740, alignment: .leading)
+      .padding(.horizontal, 28)
+      .padding(.vertical, 24)
+      .frame(maxWidth: .infinity, alignment: .center)
     }
   }
 
@@ -2322,7 +2460,7 @@ public struct ADEDesktopView: View {
           }
           Text("HTTP: http://127.0.0.1:\(protocols.mcpPort)/mcp").font(.system(.caption, design: .monospaced))
           Text("Stdio: --mcp --workspace <dir>").font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-          Text("14 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
+          Text("15 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }

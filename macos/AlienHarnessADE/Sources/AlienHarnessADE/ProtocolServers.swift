@@ -69,6 +69,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
   private let sessionSnapshotProvider: @Sendable () -> [ImportedSession]
   private let liveBridge: ADELiveControlBridge?
   private let governanceBridge: ADEGovernanceBridge?
+  private let scheduleBridge: ADEScheduleBridge?
   public let agulKernel: AgulDesktopKernel
 
   public init(
@@ -81,7 +82,8 @@ public final class DualProtocolRouter: @unchecked Sendable {
     runtimeConfigProvider: (@Sendable () -> ADEProtocolRuntimeConfig)? = nil,
     sessionSnapshotProvider: @escaping @Sendable () -> [ImportedSession] = { [] },
     liveBridge: ADELiveControlBridge? = nil,
-    governanceBridge: ADEGovernanceBridge? = nil
+    governanceBridge: ADEGovernanceBridge? = nil,
+    scheduleBridge: ADEScheduleBridge? = nil
   ) {
     self.harnessPath = harnessPath
     self._workspacePath = workspacePath
@@ -91,6 +93,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
     self.agulKernel = agulKernel ?? AgulDesktopKernel(workspacePath: workspacePath)
     self.liveBridge = liveBridge
     self.governanceBridge = governanceBridge
+    self.scheduleBridge = scheduleBridge
     self.runtimeConfigProvider = runtimeConfigProvider ?? {
       let envVar = defaultProvider == "deepseek" ? "DEEPSEEK_API_KEY" : "\(defaultProvider.uppercased())_API_KEY"
       return ADEProtocolRuntimeConfig(
@@ -585,6 +588,21 @@ public final class DualProtocolRouter: @unchecked Sendable {
       }
       let v = agulKernel.ggCheckCommand(command: cmd, allowTerminal: true, sandboxActive: true)
       return (jsonString(["ok": false, "decision": v.decision, "ruleId": v.ruleId, "reason": "Live governance bridge unavailable; check only: \(v.reason)"]), v.decision == "deny")
+    case "ade_schedule_manage":
+      let action = ((args["action"] as? String) ?? "list").lowercased()
+      let sid = (args["id"] as? String) ?? ""
+      let title = (args["title"] as? String) ?? ""
+      let cron = (args["cron"] as? String) ?? "0 17 * * 5"
+      let prompt = (args["prompt"] as? String) ?? ""
+      let iv = (args["intervalSec"] as? Int) ?? 604800
+      if let sb = scheduleBridge {
+        return (sb.manage(action, sid, title, cron, prompt, iv), false)
+      }
+      if action == "validate" || action == "create" {
+        let r = agulKernel.schedValidate(id: sid.isEmpty ? "s1" : sid, title: title, cron: cron, prompt: prompt, enabled: false, intervalSec: iv)
+        return (jsonString(["ok": r.valid, "reason": r.reason]), !r.valid)
+      }
+      return (jsonString(["ok": true, "tasks": [] as [Any]]), false)
     default:
       return ("Unknown tool: \(name)", true)
     }
@@ -873,6 +891,21 @@ public final class DualProtocolRouter: @unchecked Sendable {
           "workspace": ["type": "string"],
         ],
         "required": ["command"],
+      ],
+    ],
+    [
+      "name": "ade_schedule_manage",
+      "description": "List, validate, create, toggle, or delete recurring Automation tasks (prompts vetted by GrailGuard).",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": ["type": "string", "description": "list | validate | create | toggle | delete"],
+          "id": ["type": "string"],
+          "title": ["type": "string"],
+          "cron": ["type": "string"],
+          "prompt": ["type": "string"],
+          "intervalSec": ["type": "integer"],
+        ],
       ],
     ],
     ]

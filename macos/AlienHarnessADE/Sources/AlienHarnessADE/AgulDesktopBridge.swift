@@ -331,6 +331,45 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     return AgulSandboxPlan(allowed: false, backend: "denied", argv: [], reason: "grailguard kernel unavailable (fail-closed)")
   }
 
+  public func schedValidate(
+    id: String,
+    title: String,
+    cron: String,
+    prompt: String,
+    enabled: Bool,
+    intervalSec: Int
+  ) -> (valid: Bool, reason: String) {
+    if let resp = call([
+      "op": "sched_validate",
+      "schedId": id,
+      "title": title,
+      "cron": cron,
+      "prompt": prompt,
+      "enabled": enabled,
+      "lastRun": 0,
+      "intervalSec": intervalSec,
+    ]),
+       let valid = resp["valid"] as? Bool,
+       let reason = resp["reason"] as? String {
+      return (valid, reason)
+    }
+    return (false, "scheduler kernel unavailable (fail-closed)")
+  }
+
+  public func schedDue(enabled: Bool, lastRun: Int, intervalSec: Int, nowSec: Int) -> Bool {
+    if let resp = call([
+      "op": "sched_due",
+      "enabled": enabled,
+      "lastRun": lastRun,
+      "intervalSec": intervalSec,
+      "nowSec": nowSec,
+    ]),
+       let due = resp["due"] as? Bool {
+      return due
+    }
+    return false
+  }
+
   public func routePrompt(
     prompt: String,
     liveLlmEnabled: Bool,

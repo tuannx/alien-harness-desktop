@@ -1,0 +1,102 @@
+;;; src/plugins/automation_scheduler.aln -- Pure-Alien (--strict-types --caps none)
+;;; scheduled task validator, 5-field cron checker, due-time evaluator, and toggle helper.
+;;; Integrates fail-closed GrailGuard prompt scanning on every scheduled task.
+
+(module automation_scheduler
+  (export
+    ScheduleSpec make-schedulespec schedulespec-id schedulespec-title
+    schedulespec-cron schedulespec-prompt schedulespec-enabled
+    schedulespec-last-run schedulespec-interval-sec
+    valid-cron-5field-p schedule-due-p validate-schedule toggle-schedule)
+
+  (import grailguard :as gg)
+
+  ;; Declarative scheduled task specification matching DSH Automation semantics.
+  (struct ScheduleSpec
+    (id str)
+    (title str)
+    (cron str)
+    (prompt str)
+    (enabled bool)
+    (last-run i64)
+    (interval-sec i64))
+
+  ;; Return true when byte b is ASCII space or tab.
+  (def- hws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Return true when byte b is allowed inside a cron field ([0-9*,/-]).
+  (def- cron-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (fx= b 42)
+        (fx= b 44)
+        (fx= b 47)
+        (fx= b 45)))
+
+  ;; Scan cron expression counting space/tab-separated fields and validating field bytes.
+  (def- scan-cron-fields ((s str) (i i64) (n i64) (in-field bool) (count i64)) -> i64
+    (if (fx>= i n)
+      count
+      (let ((b (byte s i)))
+        (cond
+          ((hws-p b) (scan-cron-fields s (fx+ i 1) n nil count))
+          ((cron-byte-p b)
+           (if in-field
+             (scan-cron-fields s (fx+ i 1) n t count)
+             (scan-cron-fields s (fx+ i 1) n t (fx+ count 1))))
+          (t -1)))))
+
+  ;; Return true when expr contains exactly 5 valid cron fields using [0-9*,/-].
+  (def valid-cron-5field-p ((expr str)) -> bool
+    (fx= (scan-cron-fields expr 0 (len expr) nil 0) 5))
+
+  ;; Return true when enabled schedule has elapsed at least interval-sec since last-run.
+  (def schedule-due-p ((spec ScheduleSpec) (now-sec i64)) -> bool
+    (let ((iv (schedulespec-interval-sec spec)))
+      (and (schedulespec-enabled spec)
+           (fx> iv 0)
+           (fx>= (fx- now-sec (schedulespec-last-run spec)) iv))))
+
+  ;; Validate schedule fields, cron syntax (or positive interval), and GrailGuard prompt safety.
+  (def validate-schedule ((spec ScheduleSpec)) -> (pair bool str)
+    (let ((scan (gg/gg-scan-text (schedulespec-prompt spec))))
+      (cond
+        ((fx= (len (schedulespec-id spec)) 0)
+         (cons nil "missing schedule id"))
+        ((fx= (len (schedulespec-title spec)) 0)
+         (cons nil "missing schedule title"))
+        ((fx= (len (schedulespec-prompt spec)) 0)
+         (cons nil "missing schedule prompt"))
+        ((and (not (valid-cron-5field-p (schedulespec-cron spec)))
+              (fx<= (schedulespec-interval-sec spec) 0))
+         (cons nil "invalid cron expression and non-positive interval"))
+        ((eq (gg/guardverdict-decision scan) 'deny)
+         (cons nil (cat "prompt blocked by grailguard: " (gg/guardverdict-rule-id scan))))
+        (t
+         (cons t "schedule valid")))))
+
+  ;; Toggle a schedule's enabled flag by id; returns (found . updated-list).
+  (def- toggle-loop ((xs (list ScheduleSpec)) (id str) (enable bool))
+      -> (pair bool (list ScheduleSpec))
+    (if (null xs)
+      (cons nil nil)
+      (let ((cur (car xs)))
+        (if (equal (schedulespec-id cur) id)
+          (let ((upd (make-schedulespec
+                       (schedulespec-id cur)
+                       (schedulespec-title cur)
+                       (schedulespec-cron cur)
+                       (schedulespec-prompt cur)
+                       enable
+                       (schedulespec-last-run cur)
+                       (schedulespec-interval-sec cur))))
+            (cons t (cons upd (cdr xs))))
+          (let ((r (toggle-loop (cdr xs) id enable)))
+            (if (car r)
+              (cons t (cons cur (cdr r)))
+              (cons nil xs)))))))
+
+  ;; Public schedule toggle wrapper.
+  (def toggle-schedule ((xs (list ScheduleSpec)) (id str) (enable bool))
+      -> (pair bool (list ScheduleSpec))
+    (toggle-loop xs id enable)))

@@ -13,6 +13,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
   private let sessionStore: SessionStore
   private let protocols: ProtocolServerManager
   private let governance: RuntimeGovernanceStore
+  private let automation: AutomationStore
   private let harnessPath: String?
   private let verifyWindow: Bool
   private let snapshotPath: String?
@@ -24,6 +25,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
     sessionStore: SessionStore,
     protocols: ProtocolServerManager,
     governance: RuntimeGovernanceStore,
+    automation: AutomationStore,
     harnessPath: String?,
     verifyWindow: Bool,
     snapshotPath: String? = nil
@@ -34,6 +36,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
     self.sessionStore = sessionStore
     self.protocols = protocols
     self.governance = governance
+    self.automation = automation
     self.harnessPath = harnessPath
     self.verifyWindow = verifyWindow
     self.snapshotPath = snapshotPath
@@ -107,6 +110,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
       await store.syncAllSources()
     }
     protocols.startBoth()
+    automation.startTicker()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -114,6 +118,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    automation.stopTicker()
     protocols.stopBoth()
     client.disconnect()
     client.agulKernel.shutdown()
@@ -140,7 +145,8 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
         catalog: catalog,
         sessionStore: sessionStore,
         protocols: protocols,
-        governance: governance
+        governance: governance,
+        automation: automation
       )
     )
     win.setContentSize(NSSize(width: 1280, height: 820))
@@ -176,6 +182,46 @@ private func runOnMainSync<T: Sendable>(_ block: @MainActor () -> T) -> T {
   }
   return DispatchQueue.main.sync {
     MainActor.assumeIsolated(block)
+  }
+}
+
+private final class ScheduleStateBox: @unchecked Sendable {
+  let automation: AutomationStore
+
+  init(automation: AutomationStore) {
+    self.automation = automation
+  }
+
+  private static func encode(_ obj: [String: Any]) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
+          let s = String(data: data, encoding: .utf8) else {
+      return "{}"
+    }
+    return s
+  }
+
+  func makeBridge() -> ADEScheduleBridge {
+    let store = self.automation
+    return ADEScheduleBridge { action, id, title, cron, prompt, intervalSec in
+      runOnMainSync {
+        switch action {
+        case "create":
+          let r = store.createTask(title: title, cron: cron, prompt: prompt, intervalSec: intervalSec, enabled: false)
+          return Self.encode(["ok": r.ok, "reason": r.reason, "count": store.tasks.count])
+        case "toggle":
+          let ok = store.toggleTask(id: id)
+          return Self.encode(["ok": ok, "count": store.tasks.count])
+        case "delete":
+          let ok = store.deleteTask(id: id)
+          return Self.encode(["ok": ok, "count": store.tasks.count])
+        default:
+          let rows = store.tasks.map { t in
+            ["id": t.id, "title": t.title, "cron": t.cron, "prompt": t.prompt, "enabled": t.enabled, "intervalSec": t.intervalSec] as [String: Any]
+          }
+          return Self.encode(["ok": true, "tasks": rows])
+        }
+      }
+    }
   }
 }
 
@@ -662,7 +708,11 @@ enum AlienHarnessADEntry {
       if let m = cliModel { catalog.config.model = m }
       let kernel = AgulDesktopKernel(workspacePath: workspace)
       let governance = RuntimeGovernanceStore(agulKernel: kernel)
+      let automation = AutomationStore(agulKernel: kernel)
       let client = HarnessRpcClient(workspacePath: workspace, agulKernel: kernel)
+      automation.onTriggerPrompt = { [weak client] prompt in
+        client?.sendPrompt(prompt)
+      }
       client.allowBash = governance.policy.allowTerminal
       client.sandboxMode = governance.effectiveHarnessSandboxMode
       client.sandboxNetAllow = governance.policy.sandboxNetAllow
@@ -781,6 +831,7 @@ enum AlienHarnessADEntry {
       }
       let liveBox = LiveControlStateBox(client: client, catalog: catalog, sessionStore: sessionStore)
       let govBox = GovernanceStateBox(governance: governance, client: client)
+      let schBox = ScheduleStateBox(automation: automation)
       let router = DualProtocolRouter(
         harnessPath: harness ?? defaultHarness,
         workspacePath: workspace,
@@ -793,7 +844,8 @@ enum AlienHarnessADEntry {
           runOnMainSync { sessionStore.sessions }
         },
         liveBridge: liveBox.makeBridge(),
-        governanceBridge: govBox.makeBridge()
+        governanceBridge: govBox.makeBridge(),
+        scheduleBridge: schBox.makeBridge()
       )
       let protocols = ProtocolServerManager(router: router)
       let delegate = ADEAppDelegate(
@@ -803,6 +855,7 @@ enum AlienHarnessADEntry {
         sessionStore: sessionStore,
         protocols: protocols,
         governance: governance,
+        automation: automation,
         harnessPath: harness,
         verifyWindow: verifyWin,
         snapshotPath: snapshotPath
@@ -897,11 +950,13 @@ enum AlienHarnessADEntry {
     let mcpCallGG = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_grailguard_check\",\"arguments\":{\"kind\":\"command\",\"content\":\"rm -rf /\"}}}")
     let mcpCallSkill = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_skills_manage\",\"arguments\":{\"action\":\"vet\",\"skillId\":\"agent-reach\",\"sourceUrl\":\"https://github.com/Panniantong/Agent-Reach\",\"body\":\"Read-only web skill\"}}}")
     let mcpCallSb = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_sandbox_status\",\"arguments\":{\"workspace\":\"/tmp/ws\",\"writable\":false}}}")
+    let mcpCallSch = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_schedule_manage\",\"arguments\":{\"action\":\"validate\",\"title\":\"Weekly\",\"cron\":\"0 17 * * 5\",\"prompt\":\"Summarize status\"}}}")
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)
       && (mcpCallSkill.responses.first?.contains("gg-skill-verified") == true)
       && (mcpCallSb.responses.first?.contains("alien-k8s") == true)
+      && (mcpCallSch.responses.first?.contains("schedule valid") == true)
     let mcpToolsText = mcpTools.responses.first ?? ""
     let mcpRouterOk = (mcpInit.responses.first?.contains("\"2025-03-26\"") == true)
       && (mcpPing.responses.first?.contains("\"result\":{}") == true)
@@ -914,6 +969,7 @@ enum AlienHarnessADEntry {
       && (mcpToolsText.contains("ade_skills_manage") == true)
       && (mcpToolsText.contains("ade_sandbox_status") == true)
       && (mcpToolsText.contains("ade_run_terminal") == true)
+      && (mcpToolsText.contains("ade_schedule_manage") == true)
       && mcpReadSessionOk
       && mcpGgOk
       && (mcpCallMask.responses.first?.contains("[REDACTED]") == true)
