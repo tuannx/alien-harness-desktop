@@ -53,6 +53,14 @@ enum DevToolsSmoke {
     }
     check("a similar name is refused", "ade_codegraph", ["action": "callers", "query": "helpe"]) { _, e in e }
     check("path outside the workspace", "ade_codegraph", ["action": "hotspots", "path": "/usr"]) { _, e in e }
+    check("a file stands for its repository", "ade_codegraph", ["action": "callers", "query": "helper", "path": "a.c"]) { o, e in
+      !e && (o["matches"] as? [Any])?.count == 1
+    }
+    check("a file outside the workspace", "ade_complexity", ["path": "/etc/hosts"]) { o, e in e && (o["error"] as? String)?.contains("outside the workspace") == true }
+    try? fm.createSymbolicLink(atPath: root + "/link.c", withDestinationPath: "/etc/hosts")
+    check("a link to a file outside", "ade_complexity", ["path": "link.c"]) { o, e in e && (o["error"] as? String)?.contains("outside the workspace") == true }
+    try? fm.removeItem(atPath: root + "/link.c")
+    check("a missing file", "ade_complexity", ["path": "gone.c"]) { o, e in e && (o["error"] as? String)?.contains("No such file") == true }
     check("unchanged tree", "ade_complexity", [:]) { o, e in !e && passed(o) }
     check("bad commit name", "ade_complexity", ["base": "--output=x"]) { _, e in e }
 
@@ -93,6 +101,7 @@ enum DevToolsSmoke {
     }
     try? fm.removeItem(atPath: root + "/b.c")
     write(src, clean + "\nint tangled(int x) {\n\(branches)\n  return 0;\n}\n")
+    check("path to the edited file judges it", "ade_complexity", ["path": "a.c"]) { o, e in !e && !passed(o) }
     check("a new tangled function", "ade_complexity", [:]) { o, e in
       let f = (o["failures"] as? [[String: Any]])?.first
       return !e && !passed(o) && (f?["function"] as? String)?.contains("tangled") == true && (f?["rule"] as? String) == "cx-branches"
