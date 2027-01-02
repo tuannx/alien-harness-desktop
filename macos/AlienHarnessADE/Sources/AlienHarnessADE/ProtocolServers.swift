@@ -1450,6 +1450,9 @@ public final class DualProtocolRouter: @unchecked Sendable {
           "toId": ["type": "string"],
         ],
         "required": ["action"],
+      ],
+    ],
+    [
       "name": "ade_decider_eval",
       "description": "Evaluate a proposed tool action through the Pure-Alien local safety/ambiguity decider, OpenCode-style last-match-wins rules, and optional PreToolUse/PostToolUse hook envelope.",
       "inputSchema": [

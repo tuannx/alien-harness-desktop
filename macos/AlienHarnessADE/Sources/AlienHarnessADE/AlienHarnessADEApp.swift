@@ -1796,7 +1796,7 @@ enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":18") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":20") == true)
       && (mcpDeciderDeny.responses.first?.contains("dtd-ambiguous-delete") == true)
       && (mcpDeciderDeny.responses.first?.contains("\"isError\":true") == true)
       && (mcpDeciderHook.responses.first?.contains("PreToolUse") == true)

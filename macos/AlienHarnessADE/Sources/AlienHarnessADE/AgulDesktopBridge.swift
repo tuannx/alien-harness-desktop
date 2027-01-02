@@ -1129,6 +1129,7 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       return AgulCheckpointComparePlan(ok: true, valid: valid, rule: rule, fromId: fid, toId: tid, seqDelta: seqDelta, filesDelta: filesDelta, bytesDelta: bytesDelta, reason: reason)
     }
     return AgulCheckpointComparePlan(ok: false, valid: false, rule: "ckpt-kernel-offline", fromId: fromId, toId: toId, seqDelta: 0, filesDelta: 0, bytesDelta: 0, reason: "checkpoint_store kernel unavailable")
+  }
 
   // MARK: - Dual-Tier Safety Decider & Hook Envelope (H1)
 
