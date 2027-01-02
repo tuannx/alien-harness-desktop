@@ -86,6 +86,38 @@ public struct AgulEgressAuditResult: Sendable {
   public let rawJson: String
 }
 
+public struct AgulDxGuide: Sendable {
+  public let version: String
+  public let instructions: String
+  public let guide: String
+  public let intents: [String]
+  public let ades: [String]
+}
+
+public struct AgulDxRoute: Sendable {
+  public let intent: String
+  public let tools: [String]
+  public let nextAction: String
+  public let summary: String
+}
+
+public struct AgulDxTemplate: Sendable {
+  public let valid: Bool
+  public let ade: String
+  public let format: String
+  public let configPath: String
+  public let snippet: String
+  public let skillCmd: String
+  public let notes: String
+}
+
+public struct AgulDxRemediation: Sendable {
+  public let code: String
+  public let cause: String
+  public let nextAction: String
+  public let retryable: Bool
+}
+
 /// Thread-safe client for the persistent Pure-Alien AGUL Desktop JSONL kernel
 /// (`alien-harness-desktop --serve-kernel`). Uses synchronous line I/O under NSLock
 /// so there is no readabilityHandler EOF spin-loop.
@@ -448,6 +480,99 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       else if line.hasPrefix("-") && !line.hasPrefix("--- ") { removed += 1 }
     }
     return (files, added, removed)
+  }
+
+  public func dxGuide() -> AgulDxGuide {
+    if let resp = call(["op": "dx_guide"]),
+       let ver = resp["version"] as? String,
+       let ins = resp["instructions"] as? String,
+       let guide = resp["guide"] as? String,
+       let intents = resp["intents"] as? [String],
+       let ades = resp["ades"] as? [String] {
+      return AgulDxGuide(version: ver, instructions: ins, guide: guide, intents: intents, ades: ades)
+    }
+    return AgulDxGuide(
+      version: "0.0.0-offline",
+      instructions: "Alien Harness ADE kernel offline. Rebuild via make macos-app before trusting DX routing.",
+      guide: "# Alien Harness ADE Guide (offline)\n\nRebuild the bundled alien-harness-desktop kernel.",
+      intents: [],
+      ades: []
+    )
+  }
+
+  public func dxRoute(intent: String) -> AgulDxRoute {
+    if let resp = call(["op": "dx_route", "intent": intent]),
+       let resolved = resp["intent"] as? String,
+       let tools = resp["tools"] as? [String],
+       let nextAction = resp["nextAction"] as? String,
+       let summary = resp["summary"] as? String {
+      return AgulDxRoute(intent: resolved, tools: tools, nextAction: nextAction, summary: summary)
+    }
+    return AgulDxRoute(
+      intent: "offline",
+      tools: ["ade_get_started"],
+      nextAction: "ade_get_started(format=compact)",
+      summary: "Pure-Alien kernel unavailable"
+    )
+  }
+
+  public func dxTemplate(ade: String, binPath: String, workspace: String) -> AgulDxTemplate {
+    if let resp = call([
+      "op": "dx_template",
+      "ade": ade,
+      "binPath": binPath,
+      "workspace": workspace,
+    ]),
+       let valid = resp["valid"] as? Bool,
+       let resolved = resp["ade"] as? String,
+       let format = resp["format"] as? String,
+       let configPath = resp["configPath"] as? String,
+       let snippet = resp["snippet"] as? String,
+       let skillCmd = resp["skillCmd"] as? String,
+       let notes = resp["notes"] as? String {
+      return AgulDxTemplate(
+        valid: valid,
+        ade: resolved,
+        format: format,
+        configPath: configPath,
+        snippet: snippet,
+        skillCmd: skillCmd,
+        notes: notes
+      )
+    }
+    return AgulDxTemplate(
+      valid: false,
+      ade: ade,
+      format: "error",
+      configPath: "",
+      snippet: "",
+      skillCmd: "",
+      notes: "agentic_dx kernel unavailable (fail-closed)"
+    )
+  }
+
+  public func dxRemediation(code: String, detail: String) -> AgulDxRemediation {
+    if let resp = call(["op": "dx_remediate", "code": code, "detail": detail]),
+       let c = resp["code"] as? String,
+       let cause = resp["cause"] as? String,
+       let nextAction = resp["nextAction"] as? String,
+       let retryable = resp["retryable"] as? Bool {
+      return AgulDxRemediation(code: c, cause: cause, nextAction: nextAction, retryable: retryable)
+    }
+    return AgulDxRemediation(
+      code: "kernel_offline",
+      cause: "pure-alien kernel unavailable",
+      nextAction: "Rebuild with make macos-app and verify bundled alien-harness-desktop.",
+      retryable: false
+    )
+  }
+
+  public func dxSecretFree(_ text: String) -> Bool {
+    if let resp = call(["op": "dx_secret_free", "text": text]),
+       let free = resp["secretFree"] as? Bool {
+      return free
+    }
+    return false
   }
 
   public func routePrompt(

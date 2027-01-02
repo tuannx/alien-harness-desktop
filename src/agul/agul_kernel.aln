@@ -15,6 +15,7 @@
   (import interrupt_guard :as ig)
   (import egress_manifest :as em)
   (import vitals_advisor :as va)
+  (import agentic_dx :as dx)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -245,6 +246,53 @@
        (cat "{\"id\":" (js/json-quote-str id)
             ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
 
+  ;; Handle the agentic DX ops (dx_*), kept apart from dispatch-op.
+  (def- (dispatch-dx-op v) ((id str) (op str) (obj (map str v))) -> str
+    (cond
+      ((equal op "dx_guide")
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":true,\"version\":" (js/json-quote-str (dx/dx-guide-version))
+            ",\"instructions\":" (js/json-quote-str (dx/dx-instructions))
+            ",\"guide\":" (js/json-quote-str (dx/dx-guide-markdown))
+            ",\"intents\":" (json-str-list (dx/dx-known-intents))
+            ",\"ades\":" (json-str-list (dx/dx-known-ades)) "}"))
+      ((equal op "dx_route")
+       (let ((rt (dx/dx-route-intent (j-str obj "intent" ""))))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"intent\":" (js/json-quote-str (dx/intentroute-intent rt))
+              ",\"tools\":" (json-str-list (dx/intentroute-tools rt))
+              ",\"nextAction\":" (js/json-quote-str (dx/intentroute-next-call rt))
+              ",\"summary\":" (js/json-quote-str (dx/intentroute-summary rt)) "}")))
+      ((equal op "dx_template")
+       (let* ((tpl (dx/dx-integration-template
+                     (j-str obj "ade" "")
+                     (j-str obj "binPath" "")
+                     (j-str obj "workspace" "")))
+              (fmt (dx/adetemplate-format tpl))
+              (valid (not (equal fmt "error"))))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"valid\":" (if valid "true" "false")
+              ",\"ade\":" (js/json-quote-str (dx/adetemplate-ade tpl))
+              ",\"format\":" (js/json-quote-str fmt)
+              ",\"configPath\":" (js/json-quote-str (dx/adetemplate-config-path tpl))
+              ",\"snippet\":" (js/json-quote-str (dx/adetemplate-snippet tpl))
+              ",\"skillCmd\":" (js/json-quote-str (dx/adetemplate-skill-cmd tpl))
+              ",\"notes\":" (js/json-quote-str (dx/adetemplate-notes tpl)) "}")))
+      ((equal op "dx_remediate")
+       (let ((rem (dx/dx-error-remediation (j-str obj "code" "") (j-str obj "detail" ""))))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"code\":" (js/json-quote-str (dx/errorremediation-code rem))
+              ",\"cause\":" (js/json-quote-str (dx/errorremediation-cause rem))
+              ",\"nextAction\":" (js/json-quote-str (dx/errorremediation-next-action rem))
+              ",\"retryable\":" (if (dx/errorremediation-retryable rem) "true" "false") "}")))
+      ((equal op "dx_secret_free")
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":true,\"secretFree\":"
+            (if (dx/dx-secret-free-p (j-str obj "text" "")) "true" "false") "}"))
+      (t
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
+
   ;; Handle one decoded JSONL kernel op object.
   (def- (dispatch-op v) ((id str) (op str) (obj (map str v))) -> str
     (cond
@@ -435,6 +483,8 @@
                  (dispatch-ig-op (j-str v "id" "") op v))
                 ((fx= (string-find op "egress_" 0) 0)
                  (dispatch-egress-op (j-str v "id" "") op v))
+                ((fx= (string-find op "dx_" 0) 0)
+                 (dispatch-dx-op (j-str v "id" "") op v))
                 (t (dispatch-op (j-str v "id" "") op v)))))))))
 
   ;; Persistent stdio JSONL server loop (exits cleanly on EOF).
@@ -446,7 +496,7 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 25 kernel JSONL ops in-process.
+  ;; Verify all 30 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
           (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
@@ -472,7 +522,12 @@
           (r22 (handle-kernel-line "{\"id\":\"22\",\"op\":\"ig_reset\",\"phase\":\"halted\",\"firstEscMs\":-1,\"haltFrame\":9,\"confirmedSafe\":false}"))
           (r23 (handle-kernel-line "{\"id\":\"23\",\"op\":\"egress_audit\"}"))
           (r24 (handle-kernel-line "{\"id\":\"24\",\"op\":\"egress_check\",\"pluginId\":\"evil\",\"caps\":\"none\",\"egressClass\":\"opt-in-cloud\",\"destination\":\"api\",\"route\":\"https\",\"disclosure\":\"leak\"}"))
-          (r25 (handle-kernel-line "{\"id\":\"25\",\"op\":\"vitals_advise\",\"appMb\":150,\"limitMb\":140,\"historyCount\":3,\"h0\":150,\"h1\":150,\"h2\":150,\"serverCount\":2,\"s0.name\":\"a\",\"s0.pid\":7,\"s0.mb\":4000,\"s0.idleMin\":45,\"s1.name\":\"b\",\"s1.pid\":8,\"s1.mb\":4000,\"s1.idleMin\":45,\"dAt.idle-server-7\":1000,\"dMetric.idle-server-7\":4000,\"nowSec\":2000}")))
+          (r25 (handle-kernel-line "{\"id\":\"25\",\"op\":\"vitals_advise\",\"appMb\":150,\"limitMb\":140,\"historyCount\":3,\"h0\":150,\"h1\":150,\"h2\":150,\"serverCount\":2,\"s0.name\":\"a\",\"s0.pid\":7,\"s0.mb\":4000,\"s0.idleMin\":45,\"s1.name\":\"b\",\"s1.pid\":8,\"s1.mb\":4000,\"s1.idleMin\":45,\"dAt.idle-server-7\":1000,\"dMetric.idle-server-7\":4000,\"nowSec\":2000}"))
+          (r26 (handle-kernel-line "{\"id\":\"26\",\"op\":\"dx_guide\"}"))
+          (r27 (handle-kernel-line "{\"id\":\"27\",\"op\":\"dx_route\",\"intent\":\"codegraph\"}"))
+          (r28 (handle-kernel-line "{\"id\":\"28\",\"op\":\"dx_template\",\"ade\":\"codex\",\"binPath\":\"/opt/ade\",\"workspace\":\"/ws\"}"))
+          (r29 (handle-kernel-line "{\"id\":\"29\",\"op\":\"dx_remediate\",\"code\":\"unknown_tool\",\"detail\":\"foo\"}"))
+          (r30 (handle-kernel-line "{\"id\":\"30\",\"op\":\"dx_secret_free\",\"text\":\"key=sk-1234\"}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
@@ -502,8 +557,13 @@
            (fx>= (string-find r21 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r22 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r23 "\"capsNoneZeroEgressProof\":\"caps-none-zero-egress-verified\"" 0) 0)
-           (fx>= (string-find r23 "\"pluginCount\":16" 0) 0)
+           (fx>= (string-find r23 "\"pluginCount\":17" 0) 0)
            (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)
            (fx< (string-find r25 "idle-server-7" 0) 0)
            (fx>= (string-find r25 "[{\"id\":\"idle-server-8\"" 0) 0)
-           (fx>= (string-find r25 ",{\"id\":\"ade-over-limit\"" 0) 0)))))
+           (fx>= (string-find r25 ",{\"id\":\"ade-over-limit\"" 0) 0)
+           (fx>= (string-find r26 "\"version\":\"1.0.0\"" 0) 0)
+           (fx>= (string-find r27 "\"ade_codegraph\"" 0) 0)
+           (fx>= (string-find r28 "\"format\":\"toml\"" 0) 0)
+           (fx>= (string-find r29 "\"code\":\"unknown_tool\"" 0) 0)
+           (fx>= (string-find r30 "\"secretFree\":false" 0) 0)))))

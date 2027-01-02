@@ -302,7 +302,7 @@ enum DevToolsSmoke {
     let router = DualProtocolRouter(harnessPath: "/usr/bin/false", workspacePath: root, agulKernel: AgulDesktopKernel(workspacePath: workspace))
     let over = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_mem_check\",\"arguments\":{\"command\":[\"./a.out\",\"1\"],\"limit_mb\":50}}}")
     total += 1
-    if over.responses.first?.contains("Unknown tool") != true { failed += 1; print("[FAIL] dev-tools: the app server runs programs") }
+    if over.responses.first?.contains("unknown_tool") != true || over.responses.first?.contains("tool not found: ade_mem_check") != true { failed += 1; print("[FAIL] dev-tools: the app server runs programs") }
 
     // A code graph server that answers once and then stops reading must not take this process down.
     write(root + "/fake.sh", "#!/bin/sh\nread l\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nexec 0<&-\nsleep 1\n")

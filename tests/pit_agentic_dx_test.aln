@@ -1,0 +1,180 @@
+;;; tests/pit_agentic_dx_test.aln -- Mutation-hardened tests for agentic_dx.aln.
+
+(import agentic_dx :as dx)
+
+;; Assert a boolean condition, printing label on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two strings are equal.
+(def- assert-str ((got str) (want str) (msg str)) -> bool !io
+  (assert-true (equal got want) (cat msg ": got=[" got "] want=[" want "]")))
+
+;; Assert hay contains needle.
+(def- assert-has ((hay str) (nd str) (msg str)) -> bool !io
+  (assert-true (fx>= (string-find hay nd 0) 0) (cat msg ": missing [" nd "]")))
+
+;; Assert hay does not contain needle.
+(def- assert-not-has ((hay str) (nd str) (msg str)) -> bool !io
+  (assert-true (fx< (string-find hay nd 0) 0) (cat msg ": unexpected [" nd "]")))
+
+;; Assert a route has exact intent, first tool, tool count, next call, and summary.
+(def- assert-route ((raw str) (want-int str) (want-cnt i64) (want-first str) (want-next str) (want-sum str)) -> bool !io
+  (let ((r (dx/dx-route-intent raw)))
+    (and (assert-str (dx/intentroute-intent r) want-int (cat "intent " raw))
+         (assert-true (fx= (len (dx/intentroute-tools r)) want-cnt) (cat "count " raw))
+         (assert-str (car (dx/intentroute-tools r)) want-first (cat "first " raw))
+         (assert-str (dx/intentroute-next-call r) want-next (cat "next " raw))
+         (assert-str (dx/intentroute-summary r) want-sum (cat "sum " raw)))))
+
+;; Assert an ADE template matches expected metadata and snippet markers.
+(def- assert-ade ((raw str) (want-ade str) (want-fmt str) (want-cfg str) (want-tok str) (want-notes str)) -> bool !io
+  (let ((t-r (dx/dx-integration-template raw "/opt/ade/bin" "/ws/demo")))
+    (and (assert-str (dx/adetemplate-ade t-r) want-ade (cat "ade " raw))
+         (assert-str (dx/adetemplate-format t-r) want-fmt (cat "fmt " raw))
+         (assert-str (dx/adetemplate-config-path t-r) want-cfg (cat "cfg " raw))
+         (assert-has (dx/adetemplate-snippet t-r) want-tok (cat "tok " raw))
+         (assert-str (dx/adetemplate-skill-cmd t-r) "\"/opt/ade/bin\" --install-ade-skills" (cat "sk " raw))
+         (assert-str (dx/adetemplate-notes t-r) want-notes (cat "notes " raw))
+         (assert-true (dx/dx-secret-free-p (dx/adetemplate-snippet t-r)) (cat "sec " raw)))))
+
+;; Assert a remediation envelope matches all four fields exactly.
+(def- assert-rem ((code str) (detail str) (wc str) (wcause str) (wnext str) (wretry bool)) -> bool !io
+  (let ((e (dx/dx-error-remediation code detail)))
+    (and (assert-str (dx/errorremediation-code e) wc (cat "rem code " code))
+         (assert-str (dx/errorremediation-cause e) wcause (cat "rem cause " code))
+         (assert-str (dx/errorremediation-next-action e) wnext (cat "rem next " code))
+         (assert-true (if wretry (dx/errorremediation-retryable e) (not (dx/errorremediation-retryable e)))
+                      (cat "rem retry " code)))))
+
+;; Verify guide version, SSOT instructions, markdown guide, and secret safety.
+(def- test-guide () -> bool !io
+  (let ((ver (dx/dx-guide-version))
+        (ins (dx/dx-instructions))
+        (md (dx/dx-guide-markdown)))
+    (and (assert-str ver "1.0.0" "version")
+         (assert-has ins "v1.0.0" "ins ver")
+         (assert-has ins "ade_get_started(format=compact)" "ins start")
+         (assert-has ins "the why before edits" "ins why")
+         (assert-has ins "GrailGuard" "ins gg")
+         (assert-true (dx/dx-secret-free-p ins) "ins secret free")
+         (assert-has md "# Alien Harness ADE Guide v1.0.0" "md header")
+         (assert-has md "ade_integration_kit" "md kit")
+         (assert-has md "ade_complexity" "md cx")
+         (assert-true (dx/dx-secret-free-p md) "md secret free"))))
+
+;; Verify secret prefix detection on word boundaries and control byte checks.
+(def- test-secrets () -> bool !io
+  (and (assert-true (dx/dx-secret-free-p "") "empty")
+       (assert-true (dx/dx-secret-free-p "hello world") "plain")
+       (assert-true (dx/dx-secret-free-p "task-1234567890") "task not sk")
+       (assert-true (dx/dx-secret-free-p "disk-util") "disk not sk")
+       (assert-true (dx/dx-secret-free-p "ask-user") "ask not sk")
+       (assert-true (dx/dx-secret-free-p "aBearer token") "aBearer not Bearer")
+       (assert-true (dx/dx-secret-free-p "0AKIA1234") "0AKIA not AKIA")
+       (assert-true (dx/dx-secret-free-p "ZAIza1234") "ZAIza not AIza")
+       (assert-true (dx/dx-secret-free-p "9ghp_1234") "9ghp not ghp")
+       (assert-true (not (dx/dx-secret-free-p "sk-abc")) "sk start")
+       (assert-true (not (dx/dx-secret-free-p "key=sk-12345678")) "sk after eq")
+       (assert-true (not (dx/dx-secret-free-p "ghp_1234")) "ghp start")
+       (assert-true (not (dx/dx-secret-free-p " AKIAIOSFODNN7")) "akia space")
+       (assert-true (not (dx/dx-secret-free-p "token:AIzaSyABC")) "aiza colon")
+       (assert-true (not (dx/dx-secret-free-p "Bearer abc")) "bearer start")
+       (assert-true (not (dx/dx-secret-free-p "Bearer x")) "bearer short")
+       (assert-true (dx/dx-secret-free-p "sk") "partial sk ok")
+       (assert-true (dx/dx-secret-free-p "Bear") "partial bear ok")
+       (assert-str (dx/dx-sanitize-text "  ok text \n\t") "ok text" "sanitize trim")
+       (assert-str (dx/dx-sanitize-text "  \r\n ") "" "sanitize ws only")
+       (assert-str (dx/dx-sanitize-text "k=sk-secret") "[REDACTED]" "sanitize redacts")))
+
+;; Verify all 12 intents, normalization, and unknown fallback.
+(def- test-intents () -> bool !io
+  (and (assert-true (fx= (len (dx/dx-known-intents)) 12) "12 intents")
+       (assert-true (dx/dx-valid-intent-p "EXPLORE") "upper explore")
+       (assert-true (dx/dx-valid-intent-p " \tedit-review\r\n") "ws edit-review")
+       (assert-true (not (dx/dx-valid-intent-p "nonexistent")) "invalid intent")
+       (assert-route "  EXPLORE " "explore" 3 "ade_codegraph" "ade_codegraph(action=hotspots)" "Map repo hotspots and runtime readiness")
+       (assert-route "codegraph" "codegraph" 1 "ade_codegraph" "ade_codegraph(action=explore,query=<symbol>)" "Inspect symbol callers and callees")
+       (assert-route "complexity" "complexity" 2 "ade_complexity" "ade_complexity(base=HEAD)" "Check changed-function complexity gates")
+       (assert-route "edit-review" "edit-review" 3 "ade_review_diff" "ade_review_diff()" "Review diff stats, complexity, and trace")
+       (assert-route "security" "security" 3 "ade_grailguard_check" "ade_grailguard_check(kind=command,content=<cmd>)" "Check command safety and secret hygiene")
+       (assert-route "skills" "skills" 2 "ade_skills_manage" "ade_skills_manage(action=list)" "List, search, vet, or install skills")
+       (assert-route "sandbox" "sandbox" 3 "ade_sandbox_status" "ade_sandbox_status(writable=false)" "Inspect VM or seatbelt sandbox plan")
+       (assert-route "schedule" "schedule" 1 "ade_schedule_manage" "ade_schedule_manage(action=list)" "List or manage recurring tasks")
+       (assert-route "sessions" "sessions" 2 "ade_query_sessions" "ade_query_sessions(limit=20)" "Search and inspect imported sessions")
+       (assert-route "providers" "providers" 2 "ade_list_providers" "ade_list_providers()" "Inspect providers, models, and env keys")
+       (assert-route "trace" "trace" 2 "ade_get_trajectory" "ade_get_trajectory(limit=30)" "Inspect execution lanes and diff stats")
+       (assert-route "chat" "chat" 3 "ade_get_chat" "ade_get_chat(limit=20)" "Read live chat or dispatch a prompt")
+       (assert-route "bogus" "unknown" 2 "ade_get_started" "ade_get_started(format=compact)" "Unknown intent; inspect DX guide")))
+
+;; Verify all 7 ADE templates, escaping, secret rejection, control char rejection, and unknown ADE.
+(def- test-ades () -> bool !io
+  (let* ((esc (dx/dx-integration-template "cursor" "/a/b\"c\\d" "/ws/x\"y"))
+         (sec1 (dx/dx-integration-template "cursor" "/opt/sk-bad" "/ws"))
+         (sec2 (dx/dx-integration-template "cursor" "/opt/bin" "/ws/ghp_bad"))
+         (ctl1 (dx/dx-integration-template "cursor" "/opt/b\nin" "/ws"))
+         (ctl2 (dx/dx-integration-template "cursor" "/opt/bin" "/ws\tdir"))
+         (del1 (dx/dx-integration-template "cursor" "/opt/bin" (cat "/ws/" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 127)))))
+         (unk (dx/dx-integration-template "emacs" "/opt/bin" "/ws"))
+         (cc (dx/dx-integration-template "claude-code" "/opt/ade/bin" "/ws/demo"))
+         (ag (dx/dx-integration-template "antigravity" "/opt/ade/bin" "/ws/demo")))
+    (and (assert-true (fx= (len (dx/dx-known-ades)) 7) "7 ades")
+         (assert-true (dx/dx-valid-ade-p "ZED") "upper zed")
+         (assert-true (not (dx/dx-valid-ade-p "emacs")) "invalid ade")
+         (assert-ade "ANTIGRAVITY" "antigravity" "json" "~/.gemini/antigravity/mcp_config.json" "\"mcpServers\"" "Add under mcpServers; zero secrets embedded.")
+         (assert-ade "claude-code" "claude-code" "json" ".mcp.json" "\"type\":\"stdio\"" "Project-scoped MCP stdio config.")
+         (assert-ade "cursor" "cursor" "json" ".cursor/mcp.json" "\"args\":[\"--mcp\"" "Workspace MCP stdio config for Cursor.")
+         (assert-ade "windsurf" "windsurf" "json" "~/.codeium/windsurf/mcp_config.json" "\"alien-harness\"" "Global MCP stdio config for Windsurf.")
+         (assert-ade "zed" "zed" "json" "~/.config/zed/settings.json" "\"agent_servers\"" "ACP v1 custom agent_servers entry for Zed.")
+         (assert-ade "codex" "codex" "toml" "~/.codex/config.toml" "[mcp_servers.alien_harness]" "TOML MCP stdio server block for Codex.")
+         (assert-ade "gemini-cli" "gemini-cli" "json" "~/.gemini/settings.json" "\"mcpServers\"" "Global MCP stdio config for Gemini CLI.")
+         (assert-not-has (dx/adetemplate-snippet ag) "\"type\":\"stdio\"" "ag no stdio type")
+         (assert-has (dx/adetemplate-snippet cc) "\"type\":\"stdio\"" "cc has stdio type")
+         (assert-has (dx/adetemplate-snippet esc) "/a/b\\\"c\\\\d" "esc bin")
+         (assert-has (dx/adetemplate-snippet esc) "/ws/x\\\"y" "esc ws")
+         (assert-str (dx/adetemplate-format sec1) "error" "sec1 fmt")
+         (assert-str (dx/adetemplate-notes sec1) "refused: secret pattern detected in input" "sec1 note")
+         (assert-str (dx/adetemplate-format sec2) "error" "sec2 fmt")
+         (assert-str (dx/adetemplate-format ctl1) "error" "ctl1 fmt")
+         (assert-str (dx/adetemplate-format ctl2) "error" "ctl2 fmt")
+         (assert-str (dx/adetemplate-format del1) "error" "del1 fmt")
+         (assert-str (dx/adetemplate-ade unk) "unknown" "unk ade")
+         (assert-str (dx/adetemplate-format unk) "error" "unk fmt")
+         (assert-str (dx/adetemplate-notes unk) "unknown ade; use antigravity, claude-code, cursor, windsurf, zed, codex, or gemini-cli" "unk notes"))))
+
+;; Verify all remediation codes, normalization, default fallback, and secret redaction.
+(def- test-remediation () -> bool !io
+  (and (assert-rem "UNKNOWN_TOOL" " foo " "unknown_tool" "tool not found: foo"
+                   "Call ade_get_started(format=compact) or tools/list to inspect available tools." nil)
+       (assert-rem "unknown_tool" "sk-1234" "unknown_tool" "tool not found: [REDACTED]"
+                   "Call ade_get_started(format=compact) or tools/list to inspect available tools." nil)
+       (assert-rem "invalid_args" "bad format" "invalid_args" "invalid arguments: bad format"
+                   "Check required properties in tools/list inputSchema and retry." t)
+       (assert-rem "unknown_ade" "vim" "unknown_ade" "unsupported ade: vim"
+                   "Call ade_integration_kit(ade=all) or pick one of the 7 supported ADEs." t)
+       (assert-rem "secret_rejected" "sk-abc" "secret_rejected" "input contains secret material"
+                   "Remove raw API keys or bearer tokens; pass env var names only." nil)
+       (assert-rem "kernel_offline" "" "kernel_offline" "pure-alien kernel unavailable"
+                   "Rebuild with make macos-app and verify bundled alien-harness-desktop." nil)
+       (assert-rem "unknown_resource" "ade://x" "unknown_resource" "resource not found: ade://x"
+                   "Call resources/list or read ade://dx/guide." nil)
+       (assert-rem "" "" "error" "request failed"
+                   "Call ade_get_started(format=compact) to verify server readiness." nil)
+       (assert-rem "CUSTOM_CODE" "boom" "custom_code" "boom"
+                   "Call ade_get_started(format=compact) to verify server readiness." nil)))
+
+;; Verify case normalization boundary bytes A (65), Z (90), @ (64), [ (91).
+(def- test-case-bounds () -> bool !io
+  (and (assert-true (dx/dx-valid-intent-p "CHAT") "uppercase CHAT")
+       (assert-true (not (dx/dx-valid-intent-p "@")) "char before A")
+       (assert-true (not (dx/dx-valid-intent-p "[")) "char after Z")
+       (assert-true (dx/dx-secret-free-p "@sk") "boundary before sk")
+       (assert-true (not (dx/dx-secret-free-p "[sk-x")) "bracket boundary sk")
+       (assert-true (dx/dx-secret-free-p "zsk-x") "z is alnum")
+       (assert-true (dx/dx-secret-free-p "Ask-x") "A is alnum")))
+
+;; Run all agentic_dx test suites.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-guide) (test-secrets) (test-intents) (test-ades) (test-remediation) (test-case-bounds))
+    (progn (print "[PASS] agentic_dx") 0)
+    1))
