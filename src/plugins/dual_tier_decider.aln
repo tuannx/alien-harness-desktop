@@ -120,6 +120,7 @@
   (def- credential-target-p ((low-target str)) -> bool
     (contains-any-p low-target
                     (list "/.ssh" ".ssh/" "/.aws" ".aws/" "/.gnupg" ".gnupg/"
+                          "/.docker" ".docker/" "/.kube" ".kube/"
                           "/.config/alien-harness-desktop" "secrets.json"
                           ".env" "id_rsa" "id_ed25519" "credentials"
                           "/etc/shadow" "keychain" ".npmrc" ".netrc")))

@@ -275,17 +275,29 @@ def check_pit_summary() -> None:
             bad.append(f"{p}: status={status!r} != 'PASS'")
             continue
         json_path = pit_dir / f"{p}.json"
-        if json_path.exists():
-            try:
-                report = json.loads(json_path.read_text(encoding="utf-8"))
-                score = report.get("score_bps")
-                unviable = report.get("unviable")
-                if isinstance(score, int) and score < min_bps:
-                    bad.append(f"{p}: score_bps={score} < {min_bps}")
-                if isinstance(unviable, int) and unviable != 0:
-                    bad.append(f"{p}: unviable={unviable} != 0")
-            except Exception as exc:
-                bad.append(f"{p}: invalid .json ({exc})")
+        if not json_path.exists():
+            bad.append(f"{p}: missing .json report")
+            continue
+        try:
+            report = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            bad.append(f"{p}: invalid .json ({exc})")
+            continue
+        if not isinstance(report, dict):
+            bad.append(f"{p}: .json root is not an object")
+            continue
+        score = report.get("score_bps")
+        unviable = report.get("unviable")
+        if not isinstance(score, int) or isinstance(score, bool):
+            bad.append(f"{p}: missing or non-int score_bps={score!r}")
+            continue
+        if not isinstance(unviable, int) or isinstance(unviable, bool):
+            bad.append(f"{p}: missing or non-int unviable={unviable!r}")
+            continue
+        if score < min_bps:
+            bad.append(f"{p}: score_bps={score} < {min_bps}")
+        if unviable != 0:
+            bad.append(f"{p}: unviable={unviable} != 0")
     if bad:
         fail(
             "pit gate failed:\n  - "

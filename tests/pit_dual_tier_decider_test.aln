@@ -86,6 +86,12 @@
        (assert-v (dtd/decide-action "read" ".env" "explicit")
                  'deny 'credential 'explicit t "dtd-credential-deny"
                  "credential directory or secret access blocked" "env read")
+       (assert-v (dtd/decide-action "read" "~/.docker/config.json" "explicit")
+                 'deny 'credential 'explicit t "dtd-credential-deny"
+                 "credential directory or secret access blocked" "docker config read")
+       (assert-v (dtd/decide-action "read" "~/.kube/config" "explicit")
+                 'deny 'credential 'explicit t "dtd-credential-deny"
+                 "credential directory or secret access blocked" "kube config read")
        (assert-v (dtd/decide-action "mystery" "foo" "explicit")
                  'deny 'unknown 'explicit t "dtd-unknown-action"
                  "unknown action fails closed" "unknown action")

@@ -54,9 +54,10 @@ below:
 |---|---|---|---|
 | `ModelCatalog.swift:98,270` | `URLSession.shared.data` | `https://models.dev/api.json` | User-initiated model catalog sync only. |
 | `RuntimeGovernance.swift:395,399` | `URLSession.shared.data` | `https://api.github.com/search/repositories` | User-initiated skill search when `autoSearchSkills` is enabled. |
-| `AlienHarnessADEApp.swift:1515,1520` | `URLSession.shared.data` | `http://127.0.0.1:<mcpPort>/mcp` | Local loopback self-check during `--smoke-protocols`. |
-| `HarnessRpcClient.swift:564,971`, `ProtocolServers.swift:979`, `AlienHarnessADEApp.swift:1535,1743` | `Process()` | `alien-harness` (`--mode rpc` / `--mode acp`) | Local agent runtime subprocess; cloud LLM egress happens only when user configures a provider key. |
-| `AgulDesktopBridge.swift:208` | `Process()` | `alien-harness-desktop --serve-kernel` | Local stdio JSONL kernel for Pure-Alien leaf modules. |
+| `AlienHarnessADEApp.swift:1522,1527` | `URLSession.shared.data` | `http://127.0.0.1:<mcpPort>/mcp` | Local loopback self-check during `--smoke-protocols`. |
+| `ProtocolServers.swift:1380,1430,1473,1524`, `AlienHarnessADEApp.swift:580,626,1508` | `NWListener` / `NWConnection` | `127.0.0.1` loopback TCP/HTTP | Local ACP (`7341`) and MCP (`7342`) servers + `--smoke-protocols` mock SSE/TCP checks. |
+| `HarnessRpcClient.swift:564,971`, `ProtocolServers.swift:1005`, `AlienHarnessADEApp.swift:1542,1750` | `Process()` | `alien-harness` (`--mode rpc` / `--mode acp`) | Local agent runtime subprocess; cloud LLM egress happens only when user configures a provider key. |
+| `AgulDesktopBridge.swift:250` | `Process()` | `alien-harness-desktop --serve-kernel` | Local stdio JSONL kernel for Pure-Alien leaf modules. |
 | `RuntimeGovernance.swift:621` | `Process()` | Sandboxed terminal (`alien-k8s` or OS Seatbelt) | User- or GrailGuard-approved terminal command execution. |
 | `DevTools.swift:727,819` | `Process()` | Read-only local dev tools | Code graph / complexity / memory inspection commands. |
 | `VitalsSmoke.swift:38,48` | `Process()` | Local test child processes | Executed only during `--smoke-vitals`. |
