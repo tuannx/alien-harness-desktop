@@ -118,6 +118,124 @@ public struct AgulDxRemediation: Sendable {
   public let retryable: Bool
 }
 
+public struct AgulHunkInfo: Sendable {
+  public let index: Int
+  public let oldStart: Int
+  public let oldCount: Int
+  public let newStart: Int
+  public let newCount: Int
+  public let header: String
+  public let lineCount: Int
+
+  public func toDictionary() -> [String: Any] {
+    [
+      "index": index,
+      "oldStart": oldStart,
+      "oldCount": oldCount,
+      "newStart": newStart,
+      "newCount": newCount,
+      "header": header,
+      "lineCount": lineCount,
+    ]
+  }
+}
+
+public struct AgulHunkListResult: Sendable {
+  public let ok: Bool
+  public let valid: Bool
+  public let error: String
+  public let oldPath: String
+  public let newPath: String
+  public let count: Int
+  public let hunks: [AgulHunkInfo]
+}
+
+public struct AgulHunkApplyResult: Sendable {
+  public let ok: Bool
+  public let applied: Bool
+  public let error: String
+  public let appliedCount: Int
+  public let lines: [String]
+}
+
+public struct AgulCheckpointRecord: Sendable {
+  public let id: String
+  public let parentId: String
+  public let seq: Int
+  public let timestamp: Int
+  public let label: String
+  public let filesCount: Int
+  public let bytesEstimate: Int
+
+  public init(
+    id: String,
+    parentId: String,
+    seq: Int,
+    timestamp: Int,
+    label: String,
+    filesCount: Int,
+    bytesEstimate: Int
+  ) {
+    self.id = id
+    self.parentId = parentId
+    self.seq = seq
+    self.timestamp = timestamp
+    self.label = label
+    self.filesCount = filesCount
+    self.bytesEstimate = bytesEstimate
+  }
+
+  public func toDictionary() -> [String: Any] {
+    [
+      "id": id,
+      "parentId": parentId,
+      "seq": seq,
+      "timestamp": timestamp,
+      "label": label,
+      "filesCount": filesCount,
+      "bytesEstimate": bytesEstimate,
+    ]
+  }
+}
+
+public struct AgulCheckpointVerdict: Sendable {
+  public let ok: Bool
+  public let allowed: Bool
+  public let rule: String
+  public let reason: String
+}
+
+public struct AgulCheckpointPrunePlan: Sendable {
+  public let ok: Bool
+  public let valid: Bool
+  public let keepIds: [String]
+  public let dropIds: [String]
+  public let keptBytes: Int
+  public let droppedBytes: Int
+}
+
+public struct AgulCheckpointRollbackPlan: Sendable {
+  public let ok: Bool
+  public let valid: Bool
+  public let rule: String
+  public let targetId: String
+  public let restorePath: [String]
+  public let droppedIds: [String]
+  public let reason: String
+}
+
+public struct AgulCheckpointComparePlan: Sendable {
+  public let ok: Bool
+  public let valid: Bool
+  public let rule: String
+  public let fromId: String
+  public let toId: String
+  public let seqDelta: Int
+  public let filesDelta: Int
+  public let bytesDelta: Int
+  public let reason: String
+}
+
 /// Thread-safe client for the persistent Pure-Alien AGUL Desktop JSONL kernel
 /// (`alien-harness-desktop --serve-kernel`). Uses synchronous line I/O under NSLock
 /// so there is no readabilityHandler EOF spin-loop.
@@ -839,5 +957,135 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       proof: "unavailable",
       rawJson: raw
     )
+  }
+
+  // MARK: - Selective Hunk Diff & Shadow Checkpoints
+
+  public func hunkList(diff: String) -> AgulHunkListResult {
+    if let resp = call(["op": "hunk_list", "diff": diff]),
+       let valid = resp["valid"] as? Bool,
+       let error = resp["error"] as? String,
+       let oldPath = resp["oldPath"] as? String,
+       let newPath = resp["newPath"] as? String,
+       let count = resp["count"] as? Int,
+       let rawHunks = resp["hunks"] as? [[String: Any]] {
+      let hunks = rawHunks.compactMap { h -> AgulHunkInfo? in
+        guard let idx = h["index"] as? Int,
+              let os = h["oldStart"] as? Int,
+              let oc = h["oldCount"] as? Int,
+              let ns = h["newStart"] as? Int,
+              let nc = h["newCount"] as? Int,
+              let hdr = h["header"] as? String,
+              let lc = h["lineCount"] as? Int else { return nil }
+        return AgulHunkInfo(index: idx, oldStart: os, oldCount: oc, newStart: ns, newCount: nc, header: hdr, lineCount: lc)
+      }
+      return AgulHunkListResult(ok: true, valid: valid, error: error, oldPath: oldPath, newPath: newPath, count: count, hunks: hunks)
+    }
+    return AgulHunkListResult(ok: false, valid: false, error: "hunk_diff kernel unavailable", oldPath: "", newPath: "", count: 0, hunks: [])
+  }
+
+  public func hunkApply(diff: String, originalLines: [String], selectedIndices: [Int]) -> AgulHunkApplyResult {
+    var payload: [String: Any] = [
+      "op": "hunk_apply",
+      "diff": diff,
+      "lineCount": originalLines.count,
+      "selCount": selectedIndices.count,
+    ]
+    for (i, line) in originalLines.enumerated() {
+      payload["l\(i)"] = line
+    }
+    for (i, sel) in selectedIndices.enumerated() {
+      payload["sel\(i)"] = sel
+    }
+    if let resp = call(payload),
+       let applied = resp["applied"] as? Bool,
+       let error = resp["error"] as? String,
+       let appliedCount = resp["appliedCount"] as? Int,
+       let lines = resp["lines"] as? [String] {
+      return AgulHunkApplyResult(ok: true, applied: applied, error: error, appliedCount: appliedCount, lines: lines)
+    }
+    return AgulHunkApplyResult(ok: false, applied: false, error: "hunk_diff kernel unavailable", appliedCount: 0, lines: [])
+  }
+
+  private func ckptStoreFields(_ op: String, store: [AgulCheckpointRecord], extra: [String: Any] = [:]) -> [String: Any] {
+    var payload: [String: Any] = ["op": op, "storeCount": store.count]
+    for (i, cp) in store.enumerated() {
+      payload["c\(i).id"] = cp.id
+      payload["c\(i).parentId"] = cp.parentId
+      payload["c\(i).seq"] = cp.seq
+      payload["c\(i).timestamp"] = cp.timestamp
+      payload["c\(i).label"] = cp.label
+      payload["c\(i).filesCount"] = cp.filesCount
+      payload["c\(i).bytesEstimate"] = cp.bytesEstimate
+    }
+    for (k, v) in extra { payload[k] = v }
+    return payload
+  }
+
+  public func ckptCanAdd(
+    store: [AgulCheckpointRecord],
+    candidate: AgulCheckpointRecord,
+    maxCount: Int,
+    maxBytes: Int
+  ) -> AgulCheckpointVerdict {
+    let extra: [String: Any] = [
+      "candId": candidate.id,
+      "candParentId": candidate.parentId,
+      "candSeq": candidate.seq,
+      "candTimestamp": candidate.timestamp,
+      "candLabel": candidate.label,
+      "candFilesCount": candidate.filesCount,
+      "candBytesEstimate": candidate.bytesEstimate,
+      "maxCount": maxCount,
+      "maxBytes": maxBytes,
+    ]
+    if let resp = call(ckptStoreFields("ckpt_can_add", store: store, extra: extra)),
+       let allowed = resp["allowed"] as? Bool,
+       let rule = resp["rule"] as? String,
+       let reason = resp["reason"] as? String {
+      return AgulCheckpointVerdict(ok: true, allowed: allowed, rule: rule, reason: reason)
+    }
+    return AgulCheckpointVerdict(ok: false, allowed: false, rule: "ckpt-kernel-offline", reason: "checkpoint_store kernel unavailable")
+  }
+
+  public func ckptPrune(store: [AgulCheckpointRecord], maxCount: Int, maxBytes: Int) -> AgulCheckpointPrunePlan {
+    let extra: [String: Any] = ["maxCount": maxCount, "maxBytes": maxBytes]
+    if let resp = call(ckptStoreFields("ckpt_prune", store: store, extra: extra)),
+       let valid = resp["valid"] as? Bool,
+       let keepIds = resp["keepIds"] as? [String],
+       let dropIds = resp["dropIds"] as? [String],
+       let keptBytes = resp["keptBytes"] as? Int,
+       let droppedBytes = resp["droppedBytes"] as? Int {
+      return AgulCheckpointPrunePlan(ok: true, valid: valid, keepIds: keepIds, dropIds: dropIds, keptBytes: keptBytes, droppedBytes: droppedBytes)
+    }
+    return AgulCheckpointPrunePlan(ok: false, valid: false, keepIds: [], dropIds: [], keptBytes: 0, droppedBytes: 0)
+  }
+
+  public func ckptRollback(store: [AgulCheckpointRecord], targetId: String) -> AgulCheckpointRollbackPlan {
+    if let resp = call(ckptStoreFields("ckpt_rollback", store: store, extra: ["targetId": targetId])),
+       let valid = resp["valid"] as? Bool,
+       let rule = resp["rule"] as? String,
+       let tid = resp["targetId"] as? String,
+       let restorePath = resp["restorePath"] as? [String],
+       let droppedIds = resp["droppedIds"] as? [String],
+       let reason = resp["reason"] as? String {
+      return AgulCheckpointRollbackPlan(ok: true, valid: valid, rule: rule, targetId: tid, restorePath: restorePath, droppedIds: droppedIds, reason: reason)
+    }
+    return AgulCheckpointRollbackPlan(ok: false, valid: false, rule: "ckpt-kernel-offline", targetId: targetId, restorePath: [], droppedIds: [], reason: "checkpoint_store kernel unavailable")
+  }
+
+  public func ckptCompare(store: [AgulCheckpointRecord], fromId: String, toId: String) -> AgulCheckpointComparePlan {
+    if let resp = call(ckptStoreFields("ckpt_compare", store: store, extra: ["fromId": fromId, "toId": toId])),
+       let valid = resp["valid"] as? Bool,
+       let rule = resp["rule"] as? String,
+       let fid = resp["fromId"] as? String,
+       let tid = resp["toId"] as? String,
+       let seqDelta = resp["seqDelta"] as? Int,
+       let filesDelta = resp["filesDelta"] as? Int,
+       let bytesDelta = resp["bytesDelta"] as? Int,
+       let reason = resp["reason"] as? String {
+      return AgulCheckpointComparePlan(ok: true, valid: valid, rule: rule, fromId: fid, toId: tid, seqDelta: seqDelta, filesDelta: filesDelta, bytesDelta: bytesDelta, reason: reason)
+    }
+    return AgulCheckpointComparePlan(ok: false, valid: false, rule: "ckpt-kernel-offline", fromId: fromId, toId: toId, seqDelta: 0, filesDelta: 0, bytesDelta: 0, reason: "checkpoint_store kernel unavailable")
   }
 }
