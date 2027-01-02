@@ -1417,7 +1417,7 @@ enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":16") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":17") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)
