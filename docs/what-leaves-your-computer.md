@@ -8,7 +8,7 @@ every `make verify` run and exposed live via the `ade_egress_audit` MCP tool.
 ## Summary
 
 - **No telemetry, crash reporting, or analytics phone-home.**
-- **All 20 Pure-Alien leaf plugins compile with `--strict-types --caps none`** and
+- **All 22 Pure-Alien leaf plugins compile with `--strict-types --caps none`** and
   perform zero network, filesystem, or subprocess egress.
 - **Voice and local compute stay on-device.** Local VAD/ASR (`alien-speech`) processes
   audio on your machine and does not stream audio to cloud providers.
@@ -41,11 +41,13 @@ network, filesystem, and process capabilities statically:
 | `agentic_dx` | `none` | `none` | `local-memory` | `in-process` | SSOT DX instructions, intent routing, ADE templates, and remediation. |
 | `hunk_diff` | `none` | `none` | `local-memory` | `in-process` | Unified diff parser, strict path validator, and selective hunk applier. |
 | `checkpoint_store` | `none` | `none` | `local-memory` | `in-process` | Shadow checkpoint DAG, pruning, rollback, and compare planner. |
+| `rule_engine` | `none` | `none` | `local-memory` | `in-process` | Scoped glob rule matcher, precedence resolver, and FNV-1a 64-bit policy hash. |
+| `diag_repair` | `none` | `none` | `local-memory` | `in-process` | Compiler diagnostic parser, ranker, and bounded self-repair state machine. |
 | `dual_tier_decider` | `none` | `none` | `local-memory` | `in-process` | Local safety/ambiguity decider, last-match-wins policy rules, and PreToolUse/PostToolUse hook envelope. |
 
 ## Host Outbound Network & Subprocess Disclosure (Swift 6 App)
 
-While all 20 Pure-Alien leaf plugins are compiler-verified `--caps none`, the native
+While all 22 Pure-Alien leaf plugins are compiler-verified `--caps none`, the native
 Swift 6 macOS host application (`macos/AlienHarnessADE/`) holds standard OS networking
 and subprocess privileges. Every `URLSession` and `Process` call in the host is listed
 below:
@@ -54,10 +56,10 @@ below:
 |---|---|---|---|
 | `ModelCatalog.swift:98,270` | `URLSession.shared.data` | `https://models.dev/api.json` | User-initiated model catalog sync only. |
 | `RuntimeGovernance.swift:395,399` | `URLSession.shared.data` | `https://api.github.com/search/repositories` | User-initiated skill search when `autoSearchSkills` is enabled. |
-| `AlienHarnessADEApp.swift:1899,1904` | `URLSession.shared.data` | `http://127.0.0.1:<mcpPort>/mcp` | Local loopback self-check during `--smoke-protocols`. |
-| `ProtocolServers.swift:1554,1604,1647,1698`, `AlienHarnessADEApp.swift:580,626,1885` | `NWListener` / `NWConnection` | `127.0.0.1` loopback TCP/HTTP | Local ACP (`7341`) and MCP (`7342`) servers + `--smoke-protocols` mock SSE/TCP checks. |
-| `HarnessRpcClient.swift:564,971`, `ProtocolServers.swift:1145`, `AlienHarnessADEApp.swift:1919,2127` | `Process()` | `alien-harness` (`--mode rpc` / `--mode acp`) | Local agent runtime subprocess; cloud LLM egress happens only when user configures a provider key. |
-| `AgulDesktopBridge.swift:368` | `Process()` | `alien-harness-desktop --serve-kernel` | Local stdio JSONL kernel for Pure-Alien leaf modules. |
+| `AlienHarnessADEApp.swift:2028` | `URLSession.shared.data` | `http://127.0.0.1:<mcpPort>/mcp` | Local loopback self-check during `--smoke-protocols`. |
+| `ProtocolServers.swift:1598,1599,1637,1687,1730,1781`, `AlienHarnessADEApp.swift:556,580,626,2009` | `NWListener` / `NWConnection` | `127.0.0.1` loopback TCP/HTTP | Local ACP (`7341`) and MCP (`7342`) servers + `--smoke-protocols` mock SSE/TCP checks. |
+| `HarnessRpcClient.swift:564,971`, `ProtocolServers.swift:1184`, `AlienHarnessADEApp.swift:2043,2251` | `Process()` | `alien-harness` (`--mode rpc` / `--mode acp`) | Local agent runtime subprocess; cloud LLM egress happens only when user configures a provider key. |
+| `AgulDesktopBridge.swift:418` | `Process()` | `alien-harness-desktop --serve-kernel` | Local stdio JSONL kernel for Pure-Alien leaf modules. |
 | `RuntimeGovernance.swift:621` | `Process()` | Sandboxed terminal (`alien-k8s` or OS Seatbelt) | User- or GrailGuard-approved terminal command execution. |
 | `DevTools.swift:727,819` | `Process()` | Read-only local dev tools | Code graph / complexity / memory inspection commands. |
 | `VitalsSmoke.swift:38,48` | `Process()` | Local test child processes | Executed only during `--smoke-vitals`. |

@@ -531,6 +531,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
         return (jsonString([
           "ok": true,
           "version": guide.version,
+          "policyHash": guide.policyHash,
           "instructions": guide.instructions,
           "intent": route.intent,
           "tools": route.tools,
@@ -542,6 +543,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
             "workspace": workspacePath,
             "provider": cfg.provider,
             "model": cfg.model,
+            "policyHash": guide.policyHash,
             "mcpToolCount": Self.mcpToolsSchema.count,
             "supportedAdes": guide.ades,
           ] as [String: Any],
@@ -552,7 +554,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
         guide.instructions,
         "intent=\(route.intent) tools=\(route.tools.joined(separator: ","))",
         "next=\(route.nextAction) summary=\(route.summary)",
-        "ready: kernel=\(kernelReady) harness=\(harnessReady) model=\(cfg.provider)/\(cfg.model) tools=\(Self.mcpToolsSchema.count) guide=ade://dx/guide",
+        "ready: kernel=\(kernelReady) harness=\(harnessReady) model=\(cfg.provider)/\(cfg.model) policyHash=\(guide.policyHash) tools=\(Self.mcpToolsSchema.count) guide=ade://dx/guide",
       ].joined(separator: "\n")
       return (text, false)
     case "ade_integration_kit":
@@ -1038,6 +1040,43 @@ public final class DualProtocolRouter: @unchecked Sendable {
         rules: rules
       )
       return (jsonString(dv.toDictionary()), !dv.ok || dv.decision == "deny")
+    case "ade_resolve_rules":
+      let path = ((args["path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      var parsedRules: [AgulRuleSpec] = []
+      if let rawRules = args["rules"] as? [[String: Any]] {
+        for r in rawRules {
+          parsedRules.append(AgulRuleSpec(
+            id: (r["id"] as? String) ?? "",
+            source: (r["source"] as? String) ?? "builtin",
+            scopeGlob: (r["scopeGlob"] as? String) ?? "",
+            alwaysApply: (r["alwaysApply"] as? Bool) ?? false,
+            dirDepth: (r["dirDepth"] as? Int) ?? 0,
+            body: (r["body"] as? String) ?? ""
+          ))
+        }
+      }
+      let res = agulKernel.rulesResolve(path: path, rules: parsedRules)
+      return (res.rawJson, !res.ok)
+    case "ade_diag_repair":
+      let tool = (args["tool"] as? String) ?? "auto"
+      let text = (args["text"] as? String) ?? ""
+      let errorSig = (args["errorSig"] as? String) ?? ""
+      let maxCount = max(0, min(200, (args["maxCount"] as? Int) ?? 50))
+      let iter = max(0, (args["iter"] as? Int) ?? 0)
+      let maxIters = max(0, min(20, (args["maxIters"] as? Int) ?? 3))
+      let lastSig = (args["lastSig"] as? String) ?? ""
+      let prevSig = (args["prevSig"] as? String) ?? ""
+      let res = agulKernel.diagRepairStep(
+        iter: iter,
+        maxIters: maxIters,
+        lastSig: lastSig,
+        prevSig: prevSig,
+        tool: tool,
+        text: text,
+        errorSig: errorSig,
+        maxCount: maxCount
+      )
+      return (res.rawJson, !res.ok)
     default:
       if ADEDevTools.readOnlyTools.contains(name), let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
       return (remediationJson(code: "unknown_tool", detail: name), true)
@@ -1471,6 +1510,48 @@ public final class DualProtocolRouter: @unchecked Sendable {
           "output": ["type": "string", "description": "Tool output text scanned on PostToolUse"],
         ] as [String: Any],
         "required": ["action", "target"],
+      ],
+    ],
+    [
+      "name": "ade_resolve_rules",
+      "description": "Resolve scoped instructions (Cursor .mdc, Codex nested AGENTS.md, Windsurf rule > memory) for a target path and return deterministic 64-bit FNV-1a policyHash.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "path": ["type": "string", "description": "Target relative path to match scoped globs against"],
+          "rules": [
+            "type": "array",
+            "description": "Optional override rules array; omitted uses canonical default policy rules",
+            "items": [
+              "type": "object",
+              "properties": [
+                "id": ["type": "string"],
+                "source": ["type": "string", "enum": ["windsurf-rule", "windsurf-memory", "cursor-mdc", "codex-agents", "builtin"]],
+                "scopeGlob": ["type": "string"],
+                "alwaysApply": ["type": "boolean"],
+                "dirDepth": ["type": "integer"],
+                "body": ["type": "string"],
+              ],
+            ],
+          ],
+        ],
+      ],
+    ],
+    [
+      "name": "ade_diag_repair",
+      "description": "Parse swiftc/alien/tsc/go/rustc compiler diagnostics, deduplicate and rank error > warning > note, and step the bounded self-repair loop state machine (done, continue, halt-stuck, halt-oscillation, halt-max-iters).",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "tool": ["type": "string", "enum": ["auto", "swiftc", "alien", "tsc", "go", "rustc"]],
+          "text": ["type": "string", "description": "Raw multi-line compiler output"],
+          "errorSig": ["type": "string", "description": "Optional precomputed error signature when text is omitted"],
+          "maxCount": ["type": "integer", "description": "Max returned diagnostics (default 50)"],
+          "iter": ["type": "integer", "description": "Current repair iteration count"],
+          "maxIters": ["type": "integer", "description": "Max allowed repair iterations (default 3)"],
+          "lastSig": ["type": "string", "description": "Previous failure signature for stuck repeat detection"],
+          "prevSig": ["type": "string", "description": "Signature two steps ago for A->B->A oscillation detection"],
+        ],
       ],
     ],
     ] + ADEDevTools.readOnlySchema

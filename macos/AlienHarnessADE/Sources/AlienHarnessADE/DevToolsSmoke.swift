@@ -33,7 +33,8 @@ enum DevToolsSmoke {
       && sh("/usr/bin/cc", ["-O0", src, "-o", root + "/a.out"])
     guard ready else { print("[FAIL] dev-tools: could not prepare the test repository"); return 1 }
 
-    let tools = ADEDevTools(kernel: AgulDesktopKernel(workspacePath: workspace))
+    let sharedKernel = AgulDesktopKernel(workspacePath: workspace)
+    let tools = ADEDevTools(kernel: sharedKernel)
     var failed = 0, total = 2
     func check(_ label: String, _ tool: String, _ args: [String: Any], _ test: ([String: Any], Bool) -> Bool) {
       total += 1
@@ -249,7 +250,7 @@ enum DevToolsSmoke {
     let apart = NSTemporaryDirectory() + "ade-dev-wide-" + UUID().uuidString
     try? fm.moveItem(atPath: wide, toPath: apart)
     defer { try? fm.removeItem(atPath: apart) }
-    let names = ADEDevTools(kernel: AgulDesktopKernel(workspacePath: workspace)).call(name: "ade_complexity", args: [:], workspace: apart)?.text ?? ""
+    let names = ADEDevTools(kernel: sharedKernel).call(name: "ade_complexity", args: [:], workspace: apart)?.text ?? ""
     if (0..<30).contains(where: { !names.contains("r\($0)") }) { failed += 1; print("[FAIL] dev-tools: repository list: \(names.prefix(300))") }
 
     check("a blocked program gets a hint", "ade_mem_check", ["command": ["/usr/bin/false"], "limit_mb": 50]) { o, _ in (o["hint"] as? String)?.contains("network") == true }
@@ -299,7 +300,7 @@ enum DevToolsSmoke {
     ]
     total += 1
     if requests.contains(where: { ProtocolServerManager.isLocalRequest($0.0) != $0.1 }) { failed += 1; print("[FAIL] dev-tools: local request check") }
-    let router = DualProtocolRouter(harnessPath: "/usr/bin/false", workspacePath: root, agulKernel: AgulDesktopKernel(workspacePath: workspace))
+    let router = DualProtocolRouter(harnessPath: "/usr/bin/false", workspacePath: root, agulKernel: sharedKernel)
     let over = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_mem_check\",\"arguments\":{\"command\":[\"./a.out\",\"1\"],\"limit_mb\":50}}}")
     total += 1
     if over.responses.first?.contains("unknown_tool") != true || over.responses.first?.contains("tool not found: ade_mem_check") != true { failed += 1; print("[FAIL] dev-tools: the app server runs programs") }
@@ -308,7 +309,7 @@ enum DevToolsSmoke {
     write(root + "/fake.sh", "#!/bin/sh\nread l\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nexec 0<&-\nsleep 1\n")
     chmod(root + "/fake.sh", 0o755)
     setenv("ADE_RULITE_BIN", root + "/fake.sh", 1)
-    let broken = ADEDevTools(kernel: AgulDesktopKernel(workspacePath: workspace)).call(name: "ade_codegraph", args: ["action": "hotspots"], workspace: root)
+    let broken = ADEDevTools(kernel: sharedKernel).call(name: "ade_codegraph", args: ["action": "hotspots"], workspace: root)
     unsetenv("ADE_RULITE_BIN")
     total += 1
     if broken?.isError != true { failed += 1; print("[FAIL] dev-tools: broken code graph server") }

@@ -130,10 +130,60 @@ public struct AgulHookVerdict: Sendable {
 
 public struct AgulDxGuide: Sendable {
   public let version: String
+  public let policyHash: String
   public let instructions: String
   public let guide: String
   public let intents: [String]
   public let ades: [String]
+}
+
+public struct AgulRuleSpec: Sendable {
+  public let id: String
+  public let source: String
+  public let scopeGlob: String
+  public let alwaysApply: Bool
+  public let dirDepth: Int
+  public let body: String
+
+  public init(id: String, source: String, scopeGlob: String, alwaysApply: Bool, dirDepth: Int, body: String) {
+    self.id = id
+    self.source = source
+    self.scopeGlob = scopeGlob
+    self.alwaysApply = alwaysApply
+    self.dirDepth = dirDepth
+    self.body = body
+  }
+
+  public func toDictionary() -> [String: Any] {
+    [
+      "id": id,
+      "source": source,
+      "scopeGlob": scopeGlob,
+      "alwaysApply": alwaysApply,
+      "dirDepth": dirDepth,
+      "body": body,
+    ]
+  }
+}
+
+public struct AgulRulesResolveResult: @unchecked Sendable {
+  public let ok: Bool
+  public let path: String
+  public let policyHash: String
+  public let count: Int
+  public let rules: [[String: Any]]
+  public let rawJson: String
+}
+
+public struct AgulDiagRepairResult: @unchecked Sendable {
+  public let ok: Bool
+  public let action: String
+  public let reason: String
+  public let signature: String
+  public let nextState: [String: Any]
+  public let count: Int
+  public let diagnostics: [[String: Any]]
+  public let rawJson: String
 }
 
 public struct AgulDxRoute: Sendable {
@@ -649,10 +699,12 @@ public final class AgulDesktopKernel: @unchecked Sendable {
        let guide = resp["guide"] as? String,
        let intents = resp["intents"] as? [String],
        let ades = resp["ades"] as? [String] {
-      return AgulDxGuide(version: ver, instructions: ins, guide: guide, intents: intents, ades: ades)
+      let ph = (resp["policyHash"] as? String) ?? ""
+      return AgulDxGuide(version: ver, policyHash: ph, instructions: ins, guide: guide, intents: intents, ades: ades)
     }
     return AgulDxGuide(
       version: "0.0.0-offline",
+      policyHash: "",
       instructions: "Alien Harness ADE kernel offline. Rebuild via make macos-app before trusting DX routing.",
       guide: "# Alien Harness ADE Guide (offline)\n\nRebuild the bundled alien-harness-desktop kernel.",
       intents: [],
@@ -1228,5 +1280,111 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       reason: "dual_tier_decider kernel unavailable (fail-closed)",
       block: true
     )
+  }
+
+  // MARK: - Scoped Rule Engine & Diagnostics Repair
+
+  private static func encodeDict(_ obj: [String: Any]) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
+          let s = String(data: data, encoding: .utf8) else {
+      return "{}"
+    }
+    return s
+  }
+
+  public func rulesGlob(pattern: String, path: String) -> Bool {
+    guard let resp = call(["op": "rules_glob", "pattern": pattern, "path": path]),
+          let m = resp["match"] as? Bool else {
+      return false
+    }
+    return m
+  }
+
+  public func rulesPolicyHash(rules: [AgulRuleSpec] = []) -> String {
+    var payload: [String: Any] = ["op": "rules_policy_hash"]
+    if !rules.isEmpty {
+      payload["rules"] = rules.map { $0.toDictionary() }
+    }
+    guard let resp = call(payload),
+          let ph = resp["policyHash"] as? String else {
+      return ""
+    }
+    return ph
+  }
+
+  public func rulesResolve(path: String, rules: [AgulRuleSpec] = []) -> AgulRulesResolveResult {
+    var payload: [String: Any] = ["op": "rules_resolve", "path": path]
+    if !rules.isEmpty {
+      payload["rules"] = rules.map { $0.toDictionary() }
+    }
+    if let resp = call(payload),
+       let ph = resp["policyHash"] as? String,
+       let count = resp["count"] as? Int,
+       let rows = resp["rules"] as? [[String: Any]] {
+      return AgulRulesResolveResult(
+        ok: true,
+        path: path,
+        policyHash: ph,
+        count: count,
+        rules: rows,
+        rawJson: Self.encodeDict(resp)
+      )
+    }
+    let err: [String: Any] = ["ok": false, "error": "rule_engine kernel unavailable (fail-closed)"]
+    return AgulRulesResolveResult(ok: false, path: path, policyHash: "", count: 0, rules: [], rawJson: Self.encodeDict(err))
+  }
+
+  public func diagParse(tool: String = "auto", text: String, maxCount: Int = 50) -> (ok: Bool, count: Int, signature: String, diagnostics: [[String: Any]], rawJson: String) {
+    if let resp = call(["op": "diag_parse", "tool": tool, "text": text, "maxCount": maxCount]),
+       let count = resp["count"] as? Int,
+       let sig = resp["signature"] as? String,
+       let diags = resp["diagnostics"] as? [[String: Any]] {
+      return (true, count, sig, diags, Self.encodeDict(resp))
+    }
+    let err: [String: Any] = ["ok": false, "error": "diag_repair kernel unavailable (fail-closed)"]
+    return (false, 0, "", [], Self.encodeDict(err))
+  }
+
+  public func diagRepairStep(
+    iter: Int = 0,
+    maxIters: Int = 3,
+    lastSig: String = "",
+    prevSig: String = "",
+    tool: String = "auto",
+    text: String = "",
+    errorSig: String = "",
+    maxCount: Int = 50
+  ) -> AgulDiagRepairResult {
+    let payload: [String: Any] = [
+      "op": "diag_repair_step",
+      "iter": iter,
+      "maxIters": maxIters,
+      "lastSig": lastSig,
+      "prevSig": prevSig,
+      "tool": tool,
+      "text": text,
+      "errorSig": errorSig,
+      "maxCount": maxCount,
+    ]
+    if let resp = call(payload),
+       let action = resp["action"] as? String,
+       let reason = resp["reason"] as? String,
+       let sig = resp["signature"] as? String,
+       let ns = resp["nextState"] as? [String: Any],
+       let count = resp["count"] as? Int,
+       let diags = resp["diagnostics"] as? [[String: Any]] {
+      return AgulDiagRepairResult(
+        ok: true,
+        action: action,
+        reason: reason,
+        signature: sig,
+        nextState: ns,
+        count: count,
+        diagnostics: diags,
+        rawJson: Self.encodeDict(resp)
+      )
+    }
+    let err: [String: Any] = ["ok": false, "error": "diag_repair kernel unavailable (fail-closed)"]
+    return AgulDiagRepairResult(ok: false, action: "halt-stuck", reason: "kernel offline", signature: "", nextState: [:], count: 0, diagnostics: [], rawJson: Self.encodeDict(err))
   }
 }

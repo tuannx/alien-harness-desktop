@@ -51,6 +51,8 @@ PLUGINS = [
     "hunk_diff",
     "checkpoint_store",
     "dual_tier_decider",
+    "rule_engine",
+    "diag_repair",
 ]
 
 AGUL_MODS = [
