@@ -161,55 +161,124 @@ public struct ADEPalette: Sendable {
 
   public let focusRingRGB: ADERGBColor
 
-  // SwiftUI Colors
-  public var canvasGround: Color { canvasGroundRGB.swiftUIColor }
-  public var sidebarSurface: Color { sidebarSurfaceRGB.swiftUIColor }
-  public var elevatedSurface: Color { elevatedSurfaceRGB.swiftUIColor }
-  public var composerSurface: Color { composerSurfaceRGB.swiftUIColor }
-  public var userBubbleSurface: Color { userBubbleSurfaceRGB.swiftUIColor }
-  public var codeSurface: Color { codeSurfaceRGB.swiftUIColor }
-  public var codeHeaderSurface: Color { codeHeaderSurfaceRGB.swiftUIColor }
-  public var borderSubtle: Color { borderSubtleRGB.swiftUIColor }
-  public var borderStrong: Color { borderStrongRGB.swiftUIColor }
-  public var meterTrack: Color { meterTrackRGB.swiftUIColor }
+  // Precomputed SwiftUI & AppKit colors (zero per-frame allocations)
+  public let canvasGround: Color
+  public let canvasGroundNSColor: NSColor
+  public let sidebarSurface: Color
+  public let elevatedSurface: Color
+  public let composerSurface: Color
+  public let userBubbleSurface: Color
+  public let codeSurface: Color
+  public let codeHeaderSurface: Color
+  public let borderSubtle: Color
+  public let borderStrong: Color
+  public let meterTrack: Color
 
-  public var fgPrimary: Color { fgPrimaryRGB.swiftUIColor }
-  public var fgSecondary: Color { fgSecondaryRGB.swiftUIColor }
-  public var fgMuted: Color { fgMutedRGB.swiftUIColor }
+  public let fgPrimary: Color
+  public let fgSecondary: Color
+  public let fgMuted: Color
 
-  public var accentHero: Color { accentHeroRGB.swiftUIColor }
-  public var accentSolidBg: Color { accentSolidBgRGB.swiftUIColor }
-  public var onAccentSolid: Color { onAccentSolidRGB.swiftUIColor }
-  public var accentSoftBg: Color { accentSoftBgRGB.swiftUIColor }
+  public let accentHero: Color
+  public let accentSolidBg: Color
+  public let onAccentSolid: Color
+  public let accentSoftBg: Color
 
-  public var statusSuccess: Color { statusSuccessRGB.swiftUIColor }
-  public var statusWarning: Color { statusWarningRGB.swiftUIColor }
-  public var statusDanger: Color { statusDangerRGB.swiftUIColor }
-  public var statusInfo: Color { statusInfoRGB.swiftUIColor }
+  public let statusSuccess: Color
+  public let statusWarning: Color
+  public let statusDanger: Color
+  public let statusInfo: Color
 
-  public var focusRing: Color { focusRingRGB.swiftUIColor }
+  public let focusRing: Color
 
-  // Translucent interactive state overlays adapted per theme
-  public var surfaceSubtle: Color {
-    isDark
+  // Precomputed translucent interactive state overlays adapted per theme
+  public let surfaceSubtle: Color
+  public let surfaceHover: Color
+  public let surfaceActive: Color
+  public let shadowColor: Color
+
+  public init(
+    isDark: Bool,
+    canvasGroundRGB: ADERGBColor,
+    sidebarSurfaceRGB: ADERGBColor,
+    elevatedSurfaceRGB: ADERGBColor,
+    composerSurfaceRGB: ADERGBColor,
+    userBubbleSurfaceRGB: ADERGBColor,
+    codeSurfaceRGB: ADERGBColor,
+    codeHeaderSurfaceRGB: ADERGBColor,
+    borderSubtleRGB: ADERGBColor,
+    borderStrongRGB: ADERGBColor,
+    meterTrackRGB: ADERGBColor,
+    fgPrimaryRGB: ADERGBColor,
+    fgSecondaryRGB: ADERGBColor,
+    fgMutedRGB: ADERGBColor,
+    accentHeroRGB: ADERGBColor,
+    accentSolidBgRGB: ADERGBColor,
+    onAccentSolidRGB: ADERGBColor,
+    accentSoftBgRGB: ADERGBColor,
+    statusSuccessRGB: ADERGBColor,
+    statusWarningRGB: ADERGBColor,
+    statusDangerRGB: ADERGBColor,
+    statusInfoRGB: ADERGBColor,
+    focusRingRGB: ADERGBColor
+  ) {
+    self.isDark = isDark
+    self.canvasGroundRGB = canvasGroundRGB
+    self.sidebarSurfaceRGB = sidebarSurfaceRGB
+    self.elevatedSurfaceRGB = elevatedSurfaceRGB
+    self.composerSurfaceRGB = composerSurfaceRGB
+    self.userBubbleSurfaceRGB = userBubbleSurfaceRGB
+    self.codeSurfaceRGB = codeSurfaceRGB
+    self.codeHeaderSurfaceRGB = codeHeaderSurfaceRGB
+    self.borderSubtleRGB = borderSubtleRGB
+    self.borderStrongRGB = borderStrongRGB
+    self.meterTrackRGB = meterTrackRGB
+    self.fgPrimaryRGB = fgPrimaryRGB
+    self.fgSecondaryRGB = fgSecondaryRGB
+    self.fgMutedRGB = fgMutedRGB
+    self.accentHeroRGB = accentHeroRGB
+    self.accentSolidBgRGB = accentSolidBgRGB
+    self.onAccentSolidRGB = onAccentSolidRGB
+    self.accentSoftBgRGB = accentSoftBgRGB
+    self.statusSuccessRGB = statusSuccessRGB
+    self.statusWarningRGB = statusWarningRGB
+    self.statusDangerRGB = statusDangerRGB
+    self.statusInfoRGB = statusInfoRGB
+    self.focusRingRGB = focusRingRGB
+
+    self.canvasGround = canvasGroundRGB.swiftUIColor
+    self.canvasGroundNSColor = canvasGroundRGB.nsColor
+    self.sidebarSurface = sidebarSurfaceRGB.swiftUIColor
+    self.elevatedSurface = elevatedSurfaceRGB.swiftUIColor
+    self.composerSurface = composerSurfaceRGB.swiftUIColor
+    self.userBubbleSurface = userBubbleSurfaceRGB.swiftUIColor
+    self.codeSurface = codeSurfaceRGB.swiftUIColor
+    self.codeHeaderSurface = codeHeaderSurfaceRGB.swiftUIColor
+    self.borderSubtle = borderSubtleRGB.swiftUIColor
+    self.borderStrong = borderStrongRGB.swiftUIColor
+    self.meterTrack = meterTrackRGB.swiftUIColor
+    self.fgPrimary = fgPrimaryRGB.swiftUIColor
+    self.fgSecondary = fgSecondaryRGB.swiftUIColor
+    self.fgMuted = fgMutedRGB.swiftUIColor
+    self.accentHero = accentHeroRGB.swiftUIColor
+    self.accentSolidBg = accentSolidBgRGB.swiftUIColor
+    self.onAccentSolid = onAccentSolidRGB.swiftUIColor
+    self.accentSoftBg = accentSoftBgRGB.swiftUIColor
+    self.statusSuccess = statusSuccessRGB.swiftUIColor
+    self.statusWarning = statusWarningRGB.swiftUIColor
+    self.statusDanger = statusDangerRGB.swiftUIColor
+    self.statusInfo = statusInfoRGB.swiftUIColor
+    self.focusRing = focusRingRGB.swiftUIColor
+
+    self.surfaceSubtle = isDark
       ? Color.white.opacity(0.05)
       : Color(.sRGB, red: 0.08, green: 0.09, blue: 0.10, opacity: 0.045)
-  }
-
-  public var surfaceHover: Color {
-    isDark
+    self.surfaceHover = isDark
       ? Color.white.opacity(0.085)
       : Color(.sRGB, red: 0.08, green: 0.09, blue: 0.10, opacity: 0.08)
-  }
-
-  public var surfaceActive: Color {
-    isDark
+    self.surfaceActive = isDark
       ? Color.white.opacity(0.115)
       : Color(.sRGB, red: 0.08, green: 0.09, blue: 0.10, opacity: 0.115)
-  }
-
-  public var shadowColor: Color {
-    isDark ? Color.black.opacity(0.32) : Color.black.opacity(0.10)
+    self.shadowColor = isDark ? Color.black.opacity(0.32) : Color.black.opacity(0.10)
   }
 
   public static let dark = ADEPalette(
@@ -354,32 +423,44 @@ public struct ADEStatusPill: View {
 
 public struct ADEThemeWindowSync: NSViewRepresentable {
   let themeMode: ADEThemeMode
-  let canvasNSColor: NSColor
+  let canvasRGB: ADERGBColor
 
-  public init(themeMode: ADEThemeMode, canvasNSColor: NSColor) {
-    self.themeMode = themeMode
-    self.canvasNSColor = canvasNSColor
+  public final class Coordinator {
+    var lastThemeMode: ADEThemeMode?
+    var lastRGB: ADERGBColor?
   }
+
+  public init(themeMode: ADEThemeMode, canvasRGB: ADERGBColor) {
+    self.themeMode = themeMode
+    self.canvasRGB = canvasRGB
+  }
+
+  public func makeCoordinator() -> Coordinator { Coordinator() }
 
   public func makeNSView(context: Context) -> NSView {
     let view = NSView()
-    DispatchQueue.main.async {
-      apply(to: view.window)
-    }
+    syncIfNeeded(view: view, coordinator: context.coordinator)
     return view
   }
 
   public func updateNSView(_ nsView: NSView, context: Context) {
-    DispatchQueue.main.async {
-      apply(to: nsView.window)
-    }
+    syncIfNeeded(view: nsView, coordinator: context.coordinator)
   }
 
-  private func apply(to window: NSWindow?) {
-    guard let win = window else { return }
-    if win.appearance?.name != themeMode.nsAppearance?.name {
-      win.appearance = themeMode.nsAppearance
+  private func syncIfNeeded(view: NSView, coordinator: Coordinator) {
+    guard coordinator.lastThemeMode != themeMode || coordinator.lastRGB != canvasRGB else {
+      return
     }
-    win.backgroundColor = canvasNSColor
+    let mode = themeMode
+    let rgb = canvasRGB
+    DispatchQueue.main.async {
+      guard let win = view.window else { return }
+      coordinator.lastThemeMode = mode
+      coordinator.lastRGB = rgb
+      if win.appearance?.name != mode.nsAppearance?.name {
+        win.appearance = mode.nsAppearance
+      }
+      win.backgroundColor = rgb.nsColor
+    }
   }
 }

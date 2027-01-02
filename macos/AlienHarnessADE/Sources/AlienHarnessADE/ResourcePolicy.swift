@@ -74,6 +74,8 @@ public struct ADEResourceLimits: Equatable, Sendable {
     case .auto:
       memory = smallMemory ? 110 : 140
       disk = min(400, share)
+      warm = 2 * mb
+      delay = 20
       reason = "Recent chat in RAM, older chat on disk when idle."
     case .saveMemory:
       memory = 96
@@ -85,6 +87,7 @@ public struct ADEResourceLimits: Equatable, Sendable {
     case .saveDisk:
       memory = smallMemory ? 128 : 160
       disk = 0
+      warm = 4 * mb
       reason = "Nothing is written to disk. Older chat is compressed in RAM."
     case .custom:
       memory = min(max(cfg.customMemoryMB, ADEResourceConfig.memoryRange.lowerBound), ADEResourceConfig.memoryRange.upperBound)
@@ -96,9 +99,9 @@ public struct ADEResourceLimits: Equatable, Sendable {
       disk = 0
       reason = "Disk is almost full, so older chat stays compressed in RAM."
     }
-    let hot = min(300, max(10, Int((Double(memory) - baseMB) / messageMB)))
+    let hot = min(48, max(12, Int((Double(memory) - baseMB) / messageMB)))
     return ADEResourceLimits(
       memoryMB: memory, diskMB: disk, warmBytes: warm,
-      hotLimit: hot, hotKeep: max(6, hot / 2), hiddenDelay: delay, reason: reason)
+      hotLimit: hot, hotKeep: max(8, hot / 2), hiddenDelay: delay, reason: reason)
   }
 }

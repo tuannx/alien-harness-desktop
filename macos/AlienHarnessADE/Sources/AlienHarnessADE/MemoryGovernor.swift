@@ -173,6 +173,7 @@ public final class ADEResourceGovernor {
 
   private func release() {
     URLCache.shared.removeAllCachedResponses()
+    MDParseCache.shared.clear()
     if isVisible {
       client.trimToRecent()
     } else {
