@@ -20,6 +20,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
   private let verifyWindow: Bool
   private let snapshotPath: String?
   private let benchTurns: Int?
+  private var sigtermSource: DispatchSourceSignal?
 
   init(
     client: HarnessRpcClient,
@@ -102,6 +103,16 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
       return
     }
 
+    signal(SIGTERM, SIG_IGN)
+    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    termSrc.setEventHandler {
+      MainActor.assumeIsolated {
+        NSApplication.shared.terminate(nil)
+      }
+    }
+    termSrc.resume()
+    self.sigtermSource = termSrc
+
     protocols.startBoth()
     client.agentMcpUrl = { [weak protocols] in protocols?.agentMcpUrl }
     advisor.start()
@@ -149,6 +160,8 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    sigtermSource?.cancel()
+    sigtermSource = nil
     automation.stopTicker()
     protocols.stopBoth()
     resources.stop()

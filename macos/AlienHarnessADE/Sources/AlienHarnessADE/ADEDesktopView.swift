@@ -137,7 +137,7 @@ public struct ADEDesktopView: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .ignoresSafeArea(.container, edges: .top)
     .preferredColorScheme(vm.themeMode.colorScheme)
-    .background(ADEThemeWindowSync(themeMode: vm.themeMode, canvasNSColor: palette.canvasGroundRGB.nsColor))
+    .background(ADEThemeWindowSync(themeMode: vm.themeMode, canvasRGB: palette.canvasGroundRGB))
     .sheet(isPresented: $vm.showPalette) { commandPaletteSheet }
     .sheet(isPresented: $vm.showModelsSheet) { modelsSettingsSheet }
     .sheet(isPresented: $vm.showImportSheet) { sessionImportSheet }
@@ -1056,7 +1056,7 @@ public struct ADEDesktopView: View {
         } else {
           ScrollViewReader { proxy in
             ScrollView {
-              VStack(alignment: .leading, spacing: 22) {
+              LazyVStack(alignment: .leading, spacing: 22) {
                 if client.hiddenMessageCount > 0 {
                   Button("Load earlier messages (\(client.hiddenMessageCount))") {
                     let anchor = client.messages.first?.id
@@ -1673,58 +1673,51 @@ public struct ADEDesktopView: View {
     }
   }
 
+  @ViewBuilder
   private func chatMessageBubble(_ msg: ADEChatMessage, index: Int) -> some View {
     let isUser = (msg.role == "user")
     let isSystem = (msg.role == "system")
 
     if isSystem {
-      return AnyView(
-        HStack(spacing: 6) {
-          Image(systemName: "info.circle")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-          Text(msg.content)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-            .textSelection(.enabled)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(Capsule())
-        .frame(maxWidth: .infinity, alignment: .center)
-      )
-    }
-
-    if isUser {
-      return AnyView(
-        HStack {
-          Spacer(minLength: 80)
-          Text(msg.content)
-            .font(.system(size: 14))
-            .foregroundStyle(palette.fgPrimary)
-            .lineSpacing(4)
-            .textSelection(.enabled)
-            .padding(.horizontal, 15)
-            .padding(.vertical, 10)
-            .background(userBubbleBg)
-            .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusLarge))
-            .frame(maxWidth: 540, alignment: .trailing)
-        }
-      )
-    }
-
-    // DSH Editorial Assistant Turn (quiet prose, no repeated model header)
-    let thinkExpanded = vm.expandedThinkingIds.contains(msg.id) || (msg.isStreaming && vm.showReasoning)
-    let prevUserPrompt: String? = {
-      for j in stride(from: index - 1, through: 0, by: -1) {
-        if client.messages[j].role == "user" { return client.messages[j].content }
+      HStack(spacing: 6) {
+        Image(systemName: "info.circle")
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+        Text(msg.content)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(2)
+          .textSelection(.enabled)
       }
-      return client.promptBeforeWindow
-    }()
+      .padding(.horizontal, 12)
+      .padding(.vertical, 6)
+      .background(Color.secondary.opacity(0.08))
+      .clipShape(Capsule())
+      .frame(maxWidth: .infinity, alignment: .center)
+    } else if isUser {
+      HStack {
+        Spacer(minLength: 80)
+        Text(msg.content)
+          .font(.system(size: 14))
+          .foregroundStyle(palette.fgPrimary)
+          .lineSpacing(4)
+          .textSelection(.enabled)
+          .padding(.horizontal, 15)
+          .padding(.vertical, 10)
+          .background(userBubbleBg)
+          .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusLarge))
+          .frame(maxWidth: 540, alignment: .trailing)
+      }
+    } else {
+      // DSH Editorial Assistant Turn (quiet prose, no repeated model header)
+      let thinkExpanded = vm.expandedThinkingIds.contains(msg.id) || (msg.isStreaming && vm.showReasoning)
+      let prevUserPrompt: String? = {
+        for j in stride(from: index - 1, through: 0, by: -1) {
+          if client.messages[j].role == "user" { return client.messages[j].content }
+        }
+        return client.promptBeforeWindow
+      }()
 
-    return AnyView(
       VStack(alignment: .leading, spacing: 10) {
         if !msg.reasoning.isEmpty && vm.showReasoning {
           ADEThinkingDisclosure(
@@ -1756,7 +1749,7 @@ public struct ADEDesktopView: View {
         }
 
         if !msg.content.isEmpty {
-          ADEMarkdownView(text: msg.content)
+          ADEMarkdownView(text: msg.content).equatable()
         }
 
         if !msg.isStreaming && (!msg.content.isEmpty || !msg.toolCalls.isEmpty) {
@@ -1786,7 +1779,7 @@ public struct ADEDesktopView: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-    )
+    }
   }
 
   private var triggerCandidates: [(label: String, detail: String, icon: String, insert: String)] {

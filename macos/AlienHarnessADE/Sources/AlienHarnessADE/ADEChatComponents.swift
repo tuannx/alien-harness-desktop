@@ -3,7 +3,68 @@ import AppKit
 
 // MARK: - Clean-Room DSH Markdown Block Renderer
 
-private enum MDBlock: Identifiable {
+// MARK: - Bounded Markdown & Inline AttributedString Parse Cache
+
+@MainActor
+public final class MDParseCache {
+  public static let shared = MDParseCache()
+  public static let maxBlockEntries = 48
+  public static let maxInlineEntries = 192
+
+  private var blockMap: [String: [MDBlock]] = [:]
+  private var blockOrder: [String] = []
+  private var inlineMap: [String: AttributedString] = [:]
+  private var inlineOrder: [String] = []
+  private let inlineOpts = AttributedString.MarkdownParsingOptions(
+    interpretedSyntax: .inlineOnlyPreservingWhitespace,
+    failurePolicy: .returnPartiallyParsedIfPossible
+  )
+
+  private init() {}
+
+  public var counts: (blocks: Int, inline: Int) {
+    (blockMap.count, inlineMap.count)
+  }
+
+  fileprivate func blocks(for source: String) -> [MDBlock] {
+    if let hit = blockMap[source] { return hit }
+    let parsed = MDParser.parse(source)
+    if blockOrder.count >= Self.maxBlockEntries {
+      let oldest = blockOrder.removeFirst()
+      blockMap.removeValue(forKey: oldest)
+    }
+    blockOrder.append(source)
+    blockMap[source] = parsed
+    return parsed
+  }
+
+  public func inlineAttributed(for raw: String) -> AttributedString? {
+    if let hit = inlineMap[raw] { return hit }
+    guard let parsed = try? AttributedString(markdown: raw, options: inlineOpts) else {
+      return nil
+    }
+    if inlineOrder.count >= Self.maxInlineEntries {
+      let oldest = inlineOrder.removeFirst()
+      inlineMap.removeValue(forKey: oldest)
+    }
+    inlineOrder.append(raw)
+    inlineMap[raw] = parsed
+    return parsed
+  }
+
+  public func warmBlocks(for source: String) {
+    _ = blocks(for: source)
+  }
+
+  public func clear() {
+    blockMap.removeAll(keepingCapacity: false)
+    blockOrder.removeAll(keepingCapacity: false)
+    inlineMap.removeAll(keepingCapacity: false)
+    inlineOrder.removeAll(keepingCapacity: false)
+  }
+}
+
+private enum MDBlock: Identifiable, Equatable {
   case heading(level: Int, text: String, id: Int)
   case codeBlock(lang: String, code: String, id: Int)
   case table(headers: [String], rows: [[String]], id: Int)
@@ -189,7 +250,7 @@ private enum MDParser {
   }
 }
 
-public struct ADEMarkdownView: View {
+public struct ADEMarkdownView: View, Equatable {
   let text: String
   @Environment(\.colorScheme) private var colorScheme
 
@@ -199,8 +260,12 @@ public struct ADEMarkdownView: View {
     self.text = text
   }
 
+  public nonisolated static func == (lhs: ADEMarkdownView, rhs: ADEMarkdownView) -> Bool {
+    lhs.text == rhs.text
+  }
+
   public var body: some View {
-    let blocks = MDParser.parse(text)
+    let blocks = MDParseCache.shared.blocks(for: text)
     VStack(alignment: .leading, spacing: 10) {
       ForEach(blocks) { block in
         switch block {
@@ -260,11 +325,7 @@ public struct ADEMarkdownView: View {
   }
 
   private func inlineText(_ raw: String) -> Text {
-    let opts = AttributedString.MarkdownParsingOptions(
-      interpretedSyntax: .inlineOnlyPreservingWhitespace,
-      failurePolicy: .returnPartiallyParsedIfPossible
-    )
-    if let attr = try? AttributedString(markdown: raw, options: opts) {
+    if let attr = MDParseCache.shared.inlineAttributed(for: raw) {
       return Text(attr)
     }
     return Text(raw)
@@ -379,12 +440,8 @@ private struct ADETableView: View {
           GridRow {
             ForEach(Array(headers.indices), id: \.self) { cIdx in
               let cell = cIdx < row.count ? row[cIdx] : ""
-              let opts = AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace,
-                failurePolicy: .returnPartiallyParsedIfPossible
-              )
               Group {
-                if let attr = try? AttributedString(markdown: cell, options: opts) {
+                if let attr = MDParseCache.shared.inlineAttributed(for: cell) {
                   Text(attr)
                 } else {
                   Text(cell)

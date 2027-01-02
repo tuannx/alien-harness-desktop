@@ -23,6 +23,8 @@ final class TranscriptStore {
   private let fileUrl: URL
   private var handle: FileHandle?
   private var pages: [Page] = []
+  private let encoder = JSONEncoder()
+  private let decoder = JSONDecoder()
 
   private(set) var count = 0
   private(set) var memoryBytes = 0
@@ -60,7 +62,7 @@ final class TranscriptStore {
     while i < messages.endIndex {
       let end = min(messages.endIndex, i + Self.pageSize)
       let packed: Data? = autoreleasepool {
-        guard let raw = try? JSONEncoder().encode(Array(messages[i..<end])) else { return nil }
+        guard let raw = try? encoder.encode(Array(messages[i..<end])) else { return nil }
         return try? (raw as NSData).compressed(using: .lzfse) as Data
       }
       guard let packed else { return false }
@@ -85,7 +87,7 @@ final class TranscriptStore {
       let all: [ADEChatMessage]? = autoreleasepool {
         guard let packed = data(of: p),
               let raw = try? (packed as NSData).decompressed(using: .lzfse) as Data,
-              let decoded = try? JSONDecoder().decode([ADEChatMessage].self, from: raw),
+              let decoded = try? decoder.decode([ADEChatMessage].self, from: raw),
               decoded.count == p.count else { return nil }
         return decoded
       }
@@ -124,14 +126,19 @@ final class TranscriptStore {
     var blob = Data()
     var moved: [(index: Int, place: Place)] = []
     var left = memoryBytes
+    var plannedBytes = 0
     for (i, p) in pages.enumerated() {
       guard case .memory(let d) = p.place else { continue }
-      if left <= target || diskBytes + blob.count + d.count > diskLimit { break }
-      moved.append((i, .disk(offset: UInt64(diskBytes + blob.count), length: d.count)))
-      blob.append(d)
+      if left <= target || diskBytes + plannedBytes + d.count > diskLimit { break }
+      moved.append((i, .disk(offset: UInt64(diskBytes + plannedBytes), length: d.count)))
+      plannedBytes += d.count
       left -= d.count
     }
     guard !moved.isEmpty, let h = openHandle() else { return }
+    blob.reserveCapacity(plannedBytes)
+    for m in moved {
+      if case .memory(let d) = pages[m.index].place { blob.append(d) }
+    }
     do {
       try h.seek(toOffset: UInt64(diskBytes))
       try h.write(contentsOf: blob)
