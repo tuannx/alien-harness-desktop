@@ -1053,6 +1053,35 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     )
   }
 
+  public func egressCheck(
+    pluginId: String,
+    caps: String,
+    actualCaps: String? = nil,
+    egressClass: String = "",
+    destination: String = "",
+    route: String = "",
+    disclosure: String = ""
+  ) -> (ok: Bool, pass: Bool, rule: String, reason: String) {
+    var req: [String: Any] = [
+      "op": "egress_check",
+      "pluginId": pluginId,
+      "caps": caps,
+      "egressClass": egressClass,
+      "destination": destination,
+      "route": route,
+      "disclosure": disclosure,
+    ]
+    if let actualCaps = actualCaps {
+      req["actualCaps"] = actualCaps
+    }
+    if let resp = call(req),
+       let pass = resp["pass"] as? Bool,
+       let rule = resp["rule"] as? String {
+      return (true, pass, rule, (resp["reason"] as? String) ?? "")
+    }
+    return (false, false, "egress-kernel-offline", "kernel unavailable (fail-closed)")
+  }
+
   // MARK: - Selective Hunk Diff & Shadow Checkpoints
 
   public func hunkList(diff: String) -> AgulHunkListResult {

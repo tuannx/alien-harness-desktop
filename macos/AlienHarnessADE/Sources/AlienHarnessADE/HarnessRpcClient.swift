@@ -323,6 +323,16 @@ public final class HarnessRpcClient {
   public private(set) var workspacePath: String
   public let agulKernel: AgulDesktopKernel
 
+  nonisolated public static let preferredHarnessBinary = "/Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness-v0.10.0"
+  nonisolated public static let fallbackHarnessBinary = "/Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness"
+
+  nonisolated public static func defaultHarnessBinaryPath() -> String {
+    if FileManager.default.isExecutableFile(atPath: preferredHarnessBinary) {
+      return preferredHarnessBinary
+    }
+    return fallbackHarnessBinary
+  }
+
   nonisolated public static let localSlashCommands: Set<String> = [
     "/graph", "/map", "/cost", "/fleet", "/recall", "/recall-hybrid", "/note",
     "/branches", "/fork", "/switch", "/diff", "/merge", "/rewind", "/checkpoint",

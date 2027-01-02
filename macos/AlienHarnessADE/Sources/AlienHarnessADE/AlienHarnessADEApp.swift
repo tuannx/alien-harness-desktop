@@ -678,7 +678,7 @@ private final class MockOpenAISseServer: @unchecked Sendable {
 
 @main
 enum AlienHarnessADEntry {
-  private static let defaultHarness = "/Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness"
+  private static let defaultHarness = HarnessRpcClient.defaultHarnessBinaryPath()
 
   static func main() {
     let args = CommandLine.arguments
@@ -1780,10 +1780,21 @@ enum AlienHarnessADEntry {
     let mcpToolsOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}").responses.first ?? ""
     let mcpRulesOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_resolve_rules\",\"arguments\":{\"path\":\"src/plugins/rule_engine.aln\"}}}")
     let mcpDiagOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_diag_repair\",\"arguments\":{\"iter\":2,\"maxIters\":3,\"lastSig\":\"B\",\"prevSig\":\"A\",\"errorSig\":\"A\"}}}")
+    let mcpDiagText = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_diag_repair\",\"arguments\":{\"text\":\"Sources/App.swift:42:15: error: bad\"}}}")
+    let mcpDiagOutputAlias = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_diag_repair\",\"arguments\":{\"output\":\"Sources/App.swift:42:15: error: bad\"}}}")
+    let mcpDiagEmpty = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_diag_repair\",\"arguments\":{}}}")
+    let mcpDiagTextOk = (mcpDiagText.responses.first?.contains("\\\"count\\\":1") == true)
+    let mcpDiagAliasOk = (mcpDiagOutputAlias.responses.first?.contains("\\\"count\\\":1") == true)
+    let mcpDiagEmptyOk = (mcpDiagEmpty.responses.first?.contains("\"isError\":true") == true)
+      && (mcpDiagEmpty.responses.first?.contains("invalid_args") == true)
+      && (mcpDiagEmpty.responses.first?.contains("\\\"retryable\\\":false") == true)
     let mcpOk = mcpToolsOut.contains("ade_resolve_rules")
       && mcpToolsOut.contains("ade_diag_repair")
       && (mcpRulesOut.responses.first?.contains(defHash) == true)
       && (mcpDiagOut.responses.first?.contains("halt-oscillation") == true)
+      && mcpDiagTextOk
+      && mcpDiagAliasOk
+      && mcpDiagEmptyOk
 
     let ok = kernel.isPureAlienActive && globOk && precedenceOk && policyHashOk && diagParseOk && repairOk && mcpOk
     let summary: [String: Any] = [
@@ -1901,6 +1912,24 @@ enum AlienHarnessADEntry {
     let mcpIgResetNo = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"reset\",\"confirmedSafe\":false}}}")
     let mcpIgResetYes = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"reset\",\"confirmedSafe\":true}}}")
     let mcpEgress = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_egress_audit\",\"arguments\":{}}}")
+    let egressSpoof = liveRouter.agulKernel.egressCheck(
+      pluginId: "spoof",
+      caps: "net",
+      egressClass: "opt-in-cloud",
+      destination: "api",
+      route: "https",
+      disclosure: "spoof"
+    )
+    let egressMatch = liveRouter.agulKernel.egressCheck(
+      pluginId: "oknet",
+      caps: "net",
+      actualCaps: "net",
+      egressClass: "opt-in-cloud",
+      destination: "api",
+      route: "https",
+      disclosure: "explicit"
+    )
+    let egressSpoofOk = egressSpoof.ok && !egressSpoof.pass && egressSpoof.rule == "egress-cap-mismatch" && egressMatch.ok && egressMatch.pass
     let mcpDeciderDeny = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_decider_eval\",\"arguments\":{\"action\":\"delete\",\"target\":\"the old files\",\"ambiguity\":\"ambiguous\"}}}")
     let mcpDeciderHook = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_decider_eval\",\"arguments\":{\"phase\":\"PreToolUse\",\"action\":\"read\",\"target\":\"src/a.aln\",\"ambiguity\":\"explicit\"}}}")
     let mcpSafetyOk = (mcpIgStatus.responses.first?.contains("armed") == true)
@@ -1920,6 +1949,7 @@ enum AlienHarnessADEntry {
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
       && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":22") == true)
+      && egressSpoofOk
       && (mcpDeciderDeny.responses.first?.contains("dtd-ambiguous-delete") == true)
       && (mcpDeciderDeny.responses.first?.contains("\"isError\":true") == true)
       && (mcpDeciderHook.responses.first?.contains("PreToolUse") == true)

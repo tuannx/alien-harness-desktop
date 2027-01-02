@@ -1059,8 +1059,19 @@ public final class DualProtocolRouter: @unchecked Sendable {
       return (res.rawJson, !res.ok)
     case "ade_diag_repair":
       let tool = (args["tool"] as? String) ?? "auto"
-      let text = (args["text"] as? String) ?? ""
+      let rawText = (args["text"] as? String) ?? (args["output"] as? String) ?? ""
       let errorSig = (args["errorSig"] as? String) ?? ""
+      if rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && errorSig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let err: [String: Any] = [
+          "ok": false,
+          "code": "invalid_args",
+          "cause": "ade_diag_repair requires non-empty text, output, or errorSig",
+          "next_action": "Pass compiler output via 'text' (or 'output' alias) or a precomputed 'errorSig' and retry.",
+          "retryable": false,
+        ]
+        return (jsonString(err), true)
+      }
       let maxCount = max(0, min(200, (args["maxCount"] as? Int) ?? 50))
       let iter = max(0, (args["iter"] as? Int) ?? 0)
       let maxIters = max(0, min(20, (args["maxIters"] as? Int) ?? 3))
@@ -1072,7 +1083,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
         lastSig: lastSig,
         prevSig: prevSig,
         tool: tool,
-        text: text,
+        text: rawText,
         errorSig: errorSig,
         maxCount: maxCount
       )
@@ -1544,8 +1555,9 @@ public final class DualProtocolRouter: @unchecked Sendable {
         "type": "object",
         "properties": [
           "tool": ["type": "string", "enum": ["auto", "swiftc", "alien", "tsc", "go", "rustc"]],
-          "text": ["type": "string", "description": "Raw multi-line compiler output"],
-          "errorSig": ["type": "string", "description": "Optional precomputed error signature when text is omitted"],
+          "text": ["type": "string", "description": "Raw multi-line compiler output (alias: output)"],
+          "output": ["type": "string", "description": "Alias for text: raw multi-line compiler output"],
+          "errorSig": ["type": "string", "description": "Optional precomputed error signature when text/output is omitted"],
           "maxCount": ["type": "integer", "description": "Max returned diagnostics (default 50)"],
           "iter": ["type": "integer", "description": "Current repair iteration count"],
           "maxIters": ["type": "integer", "description": "Max allowed repair iterations (default 3)"],

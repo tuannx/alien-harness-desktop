@@ -56,9 +56,9 @@ below:
 |---|---|---|---|
 | `ModelCatalog.swift:98,270` | `URLSession.shared.data` | `https://models.dev/api.json` | User-initiated model catalog sync only. |
 | `RuntimeGovernance.swift:395,399` | `URLSession.shared.data` | `https://api.github.com/search/repositories` | User-initiated skill search when `autoSearchSkills` is enabled. |
-| `AlienHarnessADEApp.swift:2028` | `URLSession.shared.data` | `http://127.0.0.1:<mcpPort>/mcp` | Local loopback self-check during `--smoke-protocols`. |
-| `ProtocolServers.swift:1598,1599,1637,1687,1730,1781`, `AlienHarnessADEApp.swift:556,580,626,2009` | `NWListener` / `NWConnection` | `127.0.0.1` loopback TCP/HTTP | Local ACP (`7341`) and MCP (`7342`) servers + `--smoke-protocols` mock SSE/TCP checks. |
-| `HarnessRpcClient.swift:564,971`, `ProtocolServers.swift:1184`, `AlienHarnessADEApp.swift:2043,2251` | `Process()` | `alien-harness` (`--mode rpc` / `--mode acp`) | Local agent runtime subprocess; cloud LLM egress happens only when user configures a provider key. |
+| `AlienHarnessADEApp.swift:2059` | `URLSession.shared.data` | `http://127.0.0.1:<mcpPort>/mcp` | Local loopback self-check during `--smoke-protocols`. |
+| `ProtocolServers.swift:1611,1612,1650,1700,1743,1794`, `AlienHarnessADEApp.swift:556,580,626,2040` | `NWListener` / `NWConnection` | `127.0.0.1` loopback TCP/HTTP | Local ACP (`7341`) and MCP (`7342`) servers + `--smoke-protocols` mock SSE/TCP checks. |
+| `HarnessRpcClient.swift:574,981`, `ProtocolServers.swift:1195`, `AlienHarnessADEApp.swift:2074,2282` | `Process()` | `alien-harness` (`--mode rpc` / `--mode acp`) | Local agent runtime subprocess; cloud LLM egress happens only when user configures a provider key. |
 | `AgulDesktopBridge.swift:418` | `Process()` | `alien-harness-desktop --serve-kernel` | Local stdio JSONL kernel for Pure-Alien leaf modules. |
 | `RuntimeGovernance.swift:621` | `Process()` | Sandboxed terminal (`alien-k8s` or OS Seatbelt) | User- or GrailGuard-approved terminal command execution. |
 | `DevTools.swift:727,819` | `Process()` | Read-only local dev tools | Code graph / complexity / memory inspection commands. |
