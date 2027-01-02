@@ -150,13 +150,13 @@ final class ProtocolServersTests: XCTestCase {
     XCTAssertEqual(hook.obj?["block"] as? Bool, false)
   }
 
-  func testEgressAudit22Of22() {
+  func testEgressAudit23Of23() {
     let (router, kernel) = makeRouter()
     defer { kernel.shutdown() }
     let res = callTool(router, name: "ade_egress_audit")
     XCTAssertFalse(res.isError)
-    XCTAssertEqual(res.obj?["pluginCount"] as? Int, 22)
-    XCTAssertEqual(res.obj?["zeroEgressCount"] as? Int, 22)
+    XCTAssertEqual(res.obj?["pluginCount"] as? Int, 23)
+    XCTAssertEqual(res.obj?["zeroEgressCount"] as? Int, 23)
     XCTAssertEqual(res.obj?["rule"] as? String, "egress-ok")
     XCTAssertEqual(res.obj?["capsNoneZeroEgressProof"] as? String, "caps-none-zero-egress-verified")
   }

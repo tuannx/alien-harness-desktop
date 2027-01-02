@@ -53,6 +53,7 @@ PLUGINS = [
     "dual_tier_decider",
     "rule_engine",
     "diag_repair",
+    "ui_tokens",
 ]
 
 AGUL_MODS = [

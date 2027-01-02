@@ -21,6 +21,7 @@
   (import dual_tier_decider :as dtd)
   (import rule_engine :as re)
   (import diag_repair :as dr)
+  (import ui_tokens :as ut)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -835,6 +836,16 @@
                  (dispatch-rules-op (j-str v "id" "") op v))
                 ((fx= (string-find op "diag_" 0) 0)
                  (dispatch-diag-op (j-str v "id" "") op v))
+                ((equal op "ui_audit_tokens")
+                 (let ((av (ut/audit-default-design-system)))
+                   (cat "{\"id\":" (js/json-quote-str (j-str v "id" ""))
+                        ",\"ok\":true,\"pass\":" (if (ut/uiauditverdict-pass av) "true" "false")
+                        ",\"rule\":" (js/json-quote-str (ut/uiauditverdict-rule av))
+                        ",\"darkTextRatioX100\":" (str (ut/uiauditverdict-dark-text-x100 av))
+                        ",\"lightTextRatioX100\":" (str (ut/uiauditverdict-light-text-x100 av))
+                        ",\"darkAccentRatioX100\":" (str (ut/uiauditverdict-dark-accent-x100 av))
+                        ",\"lightAccentRatioX100\":" (str (ut/uiauditverdict-light-accent-x100 av))
+                        ",\"reason\":" (js/json-quote-str (ut/uiauditverdict-reason av)) "}")))
                 (t (dispatch-op (j-str v "id" "") op v)))))))))
 
   ;; Persistent stdio JSONL server loop (exits cleanly on EOF).
@@ -846,7 +857,7 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 44 kernel JSONL ops in-process.
+  ;; Verify all 45 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
           (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
@@ -893,7 +904,8 @@
           (r41 (handle-kernel-line "{\"id\":\"41\",\"op\":\"rules_policy_hash\"}"))
           (r42 (handle-kernel-line "{\"id\":\"42\",\"op\":\"rules_resolve\",\"path\":\"src/plugins/x.aln\"}"))
           (r43 (handle-kernel-line "{\"id\":\"43\",\"op\":\"diag_parse\",\"tool\":\"auto\",\"text\":\"src/a.swift:1:2: error: bad\"}"))
-          (r44 (handle-kernel-line "{\"id\":\"44\",\"op\":\"diag_repair_step\",\"iter\":2,\"maxIters\":3,\"lastSig\":\"B\",\"prevSig\":\"A\",\"errorSig\":\"A\"}")))
+          (r44 (handle-kernel-line "{\"id\":\"44\",\"op\":\"diag_repair_step\",\"iter\":2,\"maxIters\":3,\"lastSig\":\"B\",\"prevSig\":\"A\",\"errorSig\":\"A\"}"))
+          (r45 (handle-kernel-line "{\"id\":\"45\",\"op\":\"ui_audit_tokens\"}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
@@ -923,7 +935,7 @@
            (fx>= (string-find r21 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r22 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r23 "\"capsNoneZeroEgressProof\":\"caps-none-zero-egress-verified\"" 0) 0)
-           (fx>= (string-find r23 "\"pluginCount\":22" 0) 0)
+           (fx>= (string-find r23 "\"pluginCount\":23" 0) 0)
            (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)
            (fx>= (string-find r24s "\"pass\":false" 0) 0)
            (fx>= (string-find r24s "\"rule\":\"egress-cap-mismatch\"" 0) 0)
@@ -954,4 +966,6 @@
            (fx>= (string-find r41 "\"ruleCount\":5" 0) 0)
            (fx>= (string-find r42 "\"count\":5" 0) 0)
            (fx>= (string-find r43 "\"count\":1" 0) 0)
-           (fx>= (string-find r44 "\"action\":\"halt-oscillation\"" 0) 0)))))
+           (fx>= (string-find r44 "\"action\":\"halt-oscillation\"" 0) 0)
+           (fx>= (string-find r45 "\"rule\":\"ui-audit-ok\"" 0) 0)
+           (fx>= (string-find r45 "\"pass\":true" 0) 0)))))

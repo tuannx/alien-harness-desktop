@@ -1,0 +1,217 @@
+;;; src/plugins/ui_tokens.aln -- Pure-Alien (--strict-types --caps none) WCAG 2.2 AA
+;;; contrast ratio, 60/30/10 semantic palette, typography, and interaction token auditor.
+
+(module ui_tokens
+  (export
+    RgbColor make-rgbcolor rgbcolor-r rgbcolor-g rgbcolor-b
+    UiAuditVerdict make-uiauditverdict
+    uiauditverdict-pass uiauditverdict-rule
+    uiauditverdict-dark-text-x100 uiauditverdict-light-text-x100
+    uiauditverdict-dark-accent-x100 uiauditverdict-light-accent-x100
+    uiauditverdict-reason
+    clamp-channel srgb-linear-10000 relative-luminance-10000
+    contrast-ratio-x100 wcag-aa-text-p wcag-aa-ui-p
+    is-purple-ai-tell-p
+    validate-typography-spec validate-interaction-spec
+    audit-palette-tokens audit-default-design-system)
+
+  ;; 8-bit sRGB color triple (channels clamped to 0..255).
+  (struct RgbColor
+    (r i64)
+    (g i64)
+    (b i64))
+
+  ;; Structured WCAG 2.2 AA and design-token audit verdict.
+  (struct UiAuditVerdict
+    (pass bool)
+    (rule str)
+    (dark-text-x100 i64)
+    (light-text-x100 i64)
+    (dark-accent-x100 i64)
+    (light-accent-x100 i64)
+    (reason str))
+
+  ;; Clamp an integer channel value to [0, 255].
+  (def clamp-channel ((c i64)) -> i64
+    (cond
+      ((fx< c 0) 0)
+      ((fx> c 255) 255)
+      (t c)))
+
+  ;; Return integer minimum of a and b.
+  (def- i-min ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Return integer maximum of a and b.
+  (def- i-max ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Exact precomputed linear-light value (scaled 0..10000) for anchor index 0..16
+  ;; at sRGB channel 0, 16, 32, ..., 240, 255.
+  (def- srgb-anchor ((idx i64)) -> i64
+    (cond
+      ((fx<= idx 0) 0)
+      ((fx= idx 1) 52)
+      ((fx= idx 2) 144)
+      ((fx= idx 3) 296)
+      ((fx= idx 4) 513)
+      ((fx= idx 5) 802)
+      ((fx= idx 6) 1169)
+      ((fx= idx 7) 1620)
+      ((fx= idx 8) 2159)
+      ((fx= idx 9) 2789)
+      ((fx= idx 10) 3515)
+      ((fx= idx 11) 4342)
+      ((fx= idx 12) 5271)
+      ((fx= idx 13) 6308)
+      ((fx= idx 14) 7454)
+      ((fx= idx 15) 8714)
+      (t 10000)))
+
+  ;; Convert an 8-bit sRGB channel (0..255) to linear luminance scaled 0..10000
+  ;; via piecewise linear interpolation over 17 exact sRGB gamma anchor points.
+  (def srgb-linear-10000 ((c i64)) -> i64
+    (let ((cc (clamp-channel c)))
+      (cond
+        ((fx= cc 255) 10000)
+        ((fx>= cc 240)
+         (let ((lo (srgb-anchor 15))
+               (hi (srgb-anchor 16))
+               (rem (fx- cc 240)))
+           (fx+ lo (fx/ (fx* (fx- hi lo) rem) 15))))
+        (t
+         (let* ((idx (fx/ cc 16))
+                (rem (fx- cc (fx* idx 16)))
+                (lo (srgb-anchor idx))
+                (hi (srgb-anchor (fx+ idx 1))))
+           (fx+ lo (fx/ (fx* (fx- hi lo) rem) 16)))))))
+
+  ;; Compute WCAG 2.2 relative luminance scaled 0..10000.
+  (def relative-luminance-10000 ((c RgbColor)) -> i64
+    (let ((lr (srgb-linear-10000 (rgbcolor-r c)))
+          (lg (srgb-linear-10000 (rgbcolor-g c)))
+          (lb (srgb-linear-10000 (rgbcolor-b c))))
+      (fx/ (fx+ (fx+ (fx* 2126 lr) (fx* 7152 lg)) (fx* 722 lb)) 10000)))
+
+  ;; Compute WCAG 2.2 contrast ratio scaled x100 (e.g., 450 = 4.50:1, 2100 = 21.00:1).
+  (def contrast-ratio-x100 ((fg RgbColor) (bg RgbColor)) -> i64
+    (let* ((lf (relative-luminance-10000 fg))
+           (lb (relative-luminance-10000 bg))
+           (l1 (i-max lf lb))
+           (l2 (i-min lf lb)))
+      (fx/ (fx* (fx+ l1 500) 100) (fx+ l2 500))))
+
+  ;; Return true when foreground/background meets WCAG 2.2 AA normal text (>= 4.50:1).
+  (def wcag-aa-text-p ((fg RgbColor) (bg RgbColor)) -> bool
+    (fx>= (contrast-ratio-x100 fg bg) 450))
+
+  ;; Return true when foreground/background meets WCAG 2.2 AA large text and UI (>= 3.00:1).
+  (def wcag-aa-ui-p ((fg RgbColor) (bg RgbColor)) -> bool
+    (fx>= (contrast-ratio-x100 fg bg) 300))
+
+  ;; Detect purple/violet/indigo/periwinkle AI-tell accent hues.
+  ;; Neutral grays and emerald-teal accents (g > b and g > r) return nil.
+  (def is-purple-ai-tell-p ((c RgbColor)) -> bool
+    (let* ((r (clamp-channel (rgbcolor-r c)))
+           (g (clamp-channel (rgbcolor-g c)))
+           (b (clamp-channel (rgbcolor-b c)))
+           (spread (fx- b (i-min r g))))
+      (and (fx> b r)
+           (fx> b g)
+           (fx>= spread 35)
+           (or (fx>= r g)
+               (and (fx>= (fx- b g) 25)
+                    (fx>= r (fx- g 30)))))))
+
+  ;; Validate typography system constraints:
+  ;; 1..2 font families, title >= 2x body, desktop measure 60..75ch, line-height 1.50..1.75.
+  (def validate-typography-spec
+      ((font-count i64) (title-x10 i64) (body-x10 i64) (measure-ch i64) (line-height-x100 i64))
+      -> bool
+    (and (fx>= font-count 1)
+         (fx<= font-count 2)
+         (fx> body-x10 0)
+         (fx>= title-x10 (fx* body-x10 2))
+         (fx>= measure-ch 60)
+         (fx<= measure-ch 75)
+         (fx>= line-height-x100 150)
+         (fx<= line-height-x100 175)))
+
+  ;; Validate tactile interaction constraints:
+  ;; press feedback 16..80ms, hit target >= 28pt, and reduced-motion opt-out honored.
+  (def validate-interaction-spec
+      ((press-ms i64) (target-pt i64) (respects-reduced-motion bool)) -> bool
+    (and (fx>= press-ms 16)
+         (fx<= press-ms 80)
+         (fx>= target-pt 28)
+         respects-reduced-motion))
+
+  ;; Audit a paired Dark and Light semantic palette against WCAG 2.2 AA and anti-AI-tell rules.
+  (def audit-palette-tokens
+      ((dark-bg RgbColor) (dark-fg RgbColor) (dark-muted RgbColor)
+       (dark-accent RgbColor) (light-bg RgbColor) (light-fg RgbColor)
+       (light-muted RgbColor) (light-accent RgbColor)
+       (solid-cta-bg RgbColor) (solid-cta-fg RgbColor)) -> UiAuditVerdict
+    (let* ((dt (contrast-ratio-x100 dark-fg dark-bg))
+           (dm (contrast-ratio-x100 dark-muted dark-bg))
+           (da (contrast-ratio-x100 dark-accent dark-bg))
+           (lt (contrast-ratio-x100 light-fg light-bg))
+           (lm (contrast-ratio-x100 light-muted light-bg))
+           (la (contrast-ratio-x100 light-accent light-bg))
+           (cta (contrast-ratio-x100 solid-cta-fg solid-cta-bg)))
+      (cond
+        ((or (is-purple-ai-tell-p dark-accent)
+             (is-purple-ai-tell-p light-accent)
+             (is-purple-ai-tell-p solid-cta-bg))
+         (make-uiauditverdict nil "ui-purple-ai-tell" dt lt da la
+                              "accent hue flagged as purple-blue AI tell"))
+        ((or (fx< dt 450) (fx< dm 450))
+         (make-uiauditverdict nil "ui-dark-contrast-fail" dt lt da la
+                              "dark text or muted token below WCAG 4.50:1"))
+        ((or (fx< lt 450) (fx< lm 450))
+         (make-uiauditverdict nil "ui-light-contrast-fail" dt lt da la
+                              "light text or muted token below WCAG 4.50:1"))
+        ((or (fx< da 300) (fx< la 300))
+         (make-uiauditverdict nil "ui-accent-contrast-fail" dt lt da la
+                              "accent token below WCAG 3.00:1"))
+        ((fx< cta 450)
+         (make-uiauditverdict nil "ui-cta-contrast-fail" dt lt da la
+                              "solid CTA foreground below WCAG 4.50:1"))
+        (t
+         (make-uiauditverdict t "ui-audit-ok" dt lt da la
+                              "dark and light palettes meet WCAG 2.2 AA")))))
+
+  ;; Audit the canonical Alien Harness ADE Dark + Light 60/30/10 Emerald-Teal palette.
+  (def audit-default-design-system () -> UiAuditVerdict
+    (let* ((dark-bg (make-rgbcolor 20 21 23))
+           (dark-fg (make-rgbcolor 243 244 246))
+           (dark-muted (make-rgbcolor 142 149 162))
+           (dark-accent (make-rgbcolor 45 212 191))
+           (light-bg (make-rgbcolor 247 246 242))
+           (light-fg (make-rgbcolor 22 24 26))
+           (light-muted (make-rgbcolor 99 105 115))
+           (light-accent (make-rgbcolor 15 118 110))
+           (cta-bg (make-rgbcolor 15 118 110))
+           (cta-fg (make-rgbcolor 255 255 255))
+           (pv (audit-palette-tokens dark-bg dark-fg dark-muted dark-accent
+                                     light-bg light-fg light-muted light-accent
+                                     cta-bg cta-fg))
+           (typo-ok (validate-typography-spec 2 280 140 70 155))
+           (ix-ok (validate-interaction-spec 70 30 t)))
+      (cond
+        ((not (uiauditverdict-pass pv)) pv)
+        ((not typo-ok)
+         (make-uiauditverdict nil "ui-typography-fail"
+                              (uiauditverdict-dark-text-x100 pv)
+                              (uiauditverdict-light-text-x100 pv)
+                              (uiauditverdict-dark-accent-x100 pv)
+                              (uiauditverdict-light-accent-x100 pv)
+                              "default typography spec violates bounds"))
+        ((not ix-ok)
+         (make-uiauditverdict nil "ui-interaction-fail"
+                              (uiauditverdict-dark-text-x100 pv)
+                              (uiauditverdict-light-text-x100 pv)
+                              (uiauditverdict-dark-accent-x100 pv)
+                              (uiauditverdict-light-accent-x100 pv)
+                              "default interaction spec violates bounds"))
+        (t pv)))))

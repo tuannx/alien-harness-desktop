@@ -8,7 +8,7 @@ every `make verify` run and exposed live via the `ade_egress_audit` MCP tool.
 ## Summary
 
 - **No telemetry, crash reporting, or analytics phone-home.**
-- **All 22 Pure-Alien leaf plugins compile with `--strict-types --caps none`** and
+- **All 23 Pure-Alien leaf plugins compile with `--strict-types --caps none`** and
   perform zero network, filesystem, or subprocess egress.
 - **Voice and local compute stay on-device.** Local VAD/ASR (`alien-speech`) processes
   audio on your machine and does not stream audio to cloud providers.
@@ -44,10 +44,11 @@ network, filesystem, and process capabilities statically:
 | `rule_engine` | `none` | `none` | `local-memory` | `in-process` | Scoped glob rule matcher, precedence resolver, and FNV-1a 64-bit policy hash. |
 | `diag_repair` | `none` | `none` | `local-memory` | `in-process` | Compiler diagnostic parser, ranker, and bounded self-repair state machine. |
 | `dual_tier_decider` | `none` | `none` | `local-memory` | `in-process` | Local safety/ambiguity decider, last-match-wins policy rules, and PreToolUse/PostToolUse hook envelope. |
+| `ui_tokens` | `none` | `none` | `local-memory` | `in-process` | WCAG 2.2 AA contrast ratio, semantic palette, typography, and interaction token auditor. |
 
 ## Host Outbound Network & Subprocess Disclosure (Swift 6 App)
 
-While all 22 Pure-Alien leaf plugins are compiler-verified `--caps none`, the native
+While all 23 Pure-Alien leaf plugins are compiler-verified `--caps none`, the native
 Swift 6 macOS host application (`macos/AlienHarnessADE/`) holds standard OS networking
 and subprocess privileges. Every `URLSession` and `Process` call in the host is listed
 below:

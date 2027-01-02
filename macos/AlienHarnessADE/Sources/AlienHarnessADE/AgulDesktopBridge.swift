@@ -1416,4 +1416,20 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     let err: [String: Any] = ["ok": false, "error": "diag_repair kernel unavailable (fail-closed)"]
     return AgulDiagRepairResult(ok: false, action: "halt-stuck", reason: "kernel offline", signature: "", nextState: [:], count: 0, diagnostics: [], rawJson: Self.encodeDict(err))
   }
+
+  public func uiAuditTokens() -> (pass: Bool, rule: String, darkTextX100: Int, lightTextX100: Int, darkAccentX100: Int, lightAccentX100: Int) {
+    if let resp = call(["op": "ui_audit_tokens"]),
+       let pass = resp["pass"] as? Bool,
+       let rule = resp["rule"] as? String {
+      return (
+        pass: pass,
+        rule: rule,
+        darkTextX100: resp["darkTextRatioX100"] as? Int ?? 0,
+        lightTextX100: resp["lightTextRatioX100"] as? Int ?? 0,
+        darkAccentX100: resp["darkAccentRatioX100"] as? Int ?? 0,
+        lightAccentX100: resp["lightAccentRatioX100"] as? Int ?? 0
+      )
+    }
+    return (pass: false, rule: "kernel-offline", darkTextX100: 0, lightTextX100: 0, darkAccentX100: 0, lightAccentX100: 0)
+  }
 }

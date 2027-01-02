@@ -26,6 +26,7 @@
 (import dual_tier_decider :as dtd)
 (import rule_engine :as re)
 (import diag_repair :as dr)
+(import ui_tokens :as ut)
 (import agul_desktop.alien_harness_desktop :as ir)
 (import json :as js)
 (import sh :as sh)
@@ -174,7 +175,7 @@
                      (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 nil)) 'halted)
                      (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 t)) 'armed)))
          (em-m (em/default-egress-manifest))
-         (em-ok (and (fx= (len em-m) 22)
+         (em-ok (and (fx= (len em-m) 23)
                      (em/all-zero-egress-p em-m)
                      (em/egressverdict-pass (em/validate-all-entries em-m))
                      (equal (em/egressverdict-rule (em/validate-plugin-egress em-m "missing" "none"))
@@ -207,7 +208,8 @@
          (dr-d2 (dr/repair-decision (dr/repairdecision-next-state dr-d1) "E2"))
          (dr-d3 (dr/repair-decision (dr/repairdecision-next-state dr-d2) "E1"))
          (dr-ok (and (fx= (len (dr/parse-diagnostics 'auto "src/a.swift:1:2: error: bad")) 1)
-                     (eq (dr/repairdecision-action dr-d3) 'halt-oscillation))))
+                     (eq (dr/repairdecision-action dr-d3) 'halt-oscillation)))
+         (ut-ok (ut/uiauditverdict-pass (ut/audit-default-design-system))))
     (and (car c1)
          (eq (ac/actioncard-status (cdr c1)) 'approved)
          (fx= (cl/chunkwindow-total-height-px win) 3200000)
@@ -228,7 +230,8 @@
          cs-ok
          dtd-ok
          re-ok
-         dr-ok)))
+         dr-ok
+         ut-ok)))
 
 ;; Validate newline-delimited JSON RPC response output contains get_state and get_commands
 ;; and confirms the requested provider/model in strict JSON output.
@@ -279,7 +282,7 @@
         (print (cat "[PASS] rpc-smoke: harness=" harness
                     " model=" provider "/" model
                     " bytes=" (str (len out))
-                    " leaf_plugins=22/22"))
+                    " leaf_plugins=23/23"))
         0)
       (progn
         (print-err (cat "[FAIL] rpc-smoke: rc=" (str rc)
@@ -348,7 +351,7 @@
                         (fx>= (string-find spoof "\"rule\":\"egress-cap-mismatch\"" 0) 0)
                         (fx>= (string-find match "\"pass\":true" 0) 0))))
     (if (and (ak/run-kernel-self-check) spoof-ok)
-      (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=44/44 egress_spoof_blocked=true") 0)
+      (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=45/45 egress_spoof_blocked=true") 0)
       (progn (print-err "[FAIL] kernel-smoke failed") 1))))
 
 ;; CLI entrypoint dispatching --check-spec, --emit-ir, --serve-kernel, --kernel-smoke, --rpc-smoke, --acp-smoke, and --bench.

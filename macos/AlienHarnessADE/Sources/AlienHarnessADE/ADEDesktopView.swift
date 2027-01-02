@@ -21,6 +21,7 @@ public final class ADEViewModel {
   public var showModelPopover = false
   public var renameSessionKey: String? = nil
   public var renameDraftTitle: String = ""
+  public var renameError: String = ""
   public var collapsedWorkspaces: Set<String> = []
   public var protocolSnippetTab = "Zed ACP"
   public var copiedNotice = ""
@@ -40,8 +41,19 @@ public final class ADEViewModel {
   public var copiedMessageId: UUID? = nil
   public var showSessionPopover = false
   public var touchStore = AlienHarnessADETouchStore()
+  public var themeMode: ADEThemeMode {
+    didSet {
+      if !themeOverrideActive {
+        themeMode.persist()
+      }
+    }
+  }
+  private let themeOverrideActive: Bool
 
-  public init() {}
+  public init(themeOverride: ADEThemeMode? = nil) {
+    self.themeOverrideActive = (themeOverride != nil)
+    self.themeMode = themeOverride ?? ADEThemeMode.loadPersisted()
+  }
 }
 
 public struct ADEDesktopView: View {
@@ -77,11 +89,16 @@ public struct ADEDesktopView: View {
     self.advisor = advisor
   }
 
-  private let sidebarBg = Color(red: 0.128, green: 0.138, blue: 0.160)
-  private let canvasBg = Color(red: 0.086, green: 0.090, blue: 0.102)
-  private let composerBg = Color(red: 0.122, green: 0.127, blue: 0.142)
-  private let userBubbleBg = Color(red: 0.175, green: 0.184, blue: 0.208)
-  private let hairlineColor = Color.white.opacity(0.08)
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @FocusState private var composerFocused: Bool
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
+  private var sidebarBg: Color { palette.sidebarSurface }
+  private var canvasBg: Color { palette.canvasGround }
+  private var composerBg: Color { palette.composerSurface }
+  private var userBubbleBg: Color { palette.userBubbleSurface }
+  private var hairlineColor: Color { palette.borderSubtle }
 
   public var body: some View {
     GeometryReader { geo in
@@ -119,29 +136,55 @@ public struct ADEDesktopView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .ignoresSafeArea(.container, edges: .top)
-    .preferredColorScheme(.dark)
+    .preferredColorScheme(vm.themeMode.colorScheme)
+    .background(ADEThemeWindowSync(themeMode: vm.themeMode, canvasNSColor: palette.canvasGroundRGB.nsColor))
     .sheet(isPresented: $vm.showPalette) { commandPaletteSheet }
     .sheet(isPresented: $vm.showModelsSheet) { modelsSettingsSheet }
     .sheet(isPresented: $vm.showImportSheet) { sessionImportSheet }
     .sheet(isPresented: $vm.showProtocolsSheet) { protocolsSheet }
     .sheet(isPresented: Binding(
       get: { vm.renameSessionKey != nil },
-      set: { if !$0 { vm.renameSessionKey = nil } }
+      set: { if !$0 { vm.renameSessionKey = nil; vm.renameError = "" } }
     )) {
+      let trimmedTitle = vm.renameDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
       VStack(alignment: .leading, spacing: 12) {
         Text("Rename Session").font(.headline)
-        TextField("Session title", text: $vm.renameDraftTitle)
-          .textFieldStyle(.roundedBorder)
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Session title")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(palette.fgSecondary)
+          TextField("Enter a descriptive title", text: $vm.renameDraftTitle)
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel("Session title")
+            .onChange(of: vm.renameDraftTitle) { _, _ in
+              if !vm.renameError.isEmpty { vm.renameError = "" }
+            }
+          if !vm.renameError.isEmpty {
+            Text(vm.renameError)
+              .font(.caption2)
+              .foregroundStyle(palette.statusDanger)
+              .accessibilityLabel("Validation error: \(vm.renameError)")
+          }
+        }
         HStack {
           Spacer()
-          Button("Cancel") { vm.renameSessionKey = nil }
+          Button("Cancel") {
+            vm.renameSessionKey = nil
+            vm.renameError = ""
+          }
           Button("Save") {
+            guard !trimmedTitle.isEmpty else {
+              vm.renameError = "Title cannot be empty."
+              return
+            }
             if let k = vm.renameSessionKey {
-              sessionStore.renameSession(uniqueKey: k, newTitle: vm.renameDraftTitle)
+              sessionStore.renameSession(uniqueKey: k, newTitle: trimmedTitle)
             }
             vm.renameSessionKey = nil
+            vm.renameError = ""
           }
           .buttonStyle(.borderedProminent)
+          .disabled(trimmedTitle.isEmpty)
         }
       }
       .padding(18)
@@ -283,18 +326,18 @@ public struct ADEDesktopView: View {
       HStack(spacing: 7) {
         Image(systemName: "cpu.fill")
           .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(Color(red: 0.56, green: 0.65, blue: 0.92))
+          .foregroundStyle(palette.accentHero)
         Text("Alien Harness")
           .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(.primary)
+          .foregroundStyle(palette.fgPrimary)
         Text("ADE")
           .font(.system(size: 9.5, weight: .semibold))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(palette.fgSecondary)
           .padding(.horizontal, 5)
           .padding(.vertical, 1.5)
           .overlay(
             RoundedRectangle(cornerRadius: 4)
-              .stroke(Color.white.opacity(0.22), lineWidth: 1)
+              .stroke(palette.borderStrong, lineWidth: 1)
           )
         Spacer()
       }
@@ -309,24 +352,27 @@ public struct ADEDesktopView: View {
         HStack(spacing: 7) {
           Image(systemName: "plus.circle")
             .font(.system(size: 13))
+            .foregroundStyle(palette.accentHero)
           Text("New Session")
             .font(.system(size: 13, weight: .medium))
           Spacer()
           Text("⌘N")
-            .font(.system(size: 10.5))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(palette.fgMuted)
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(palette.fgPrimary)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.white.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .background(palette.surfaceHover)
+        .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusMedium))
         .overlay(
-          RoundedRectangle(cornerRadius: 9)
-            .stroke(Color.white.opacity(0.06), lineWidth: 1)
+          RoundedRectangle(cornerRadius: ADETypography.radiusMedium)
+            .stroke(palette.borderSubtle, lineWidth: 1)
         )
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableButtonStyle())
+      .accessibilityLabel("New Session")
+      .accessibilityHint("Starts a fresh conversation")
       .padding(.horizontal, 12)
       .padding(.bottom, 10)
 
@@ -374,17 +420,18 @@ public struct ADEDesktopView: View {
           .foregroundStyle(.secondary)
         Spacer()
         Button {
-          withAnimation(.easeOut(duration: 0.14)) {
+          withAnimation(ADEMotion.enter(reduceMotion: reduceMotion)) {
             vm.showSidebarSearch.toggle()
           }
         } label: {
           Image(systemName: "magnifyingglass")
             .font(.system(size: 12))
-            .foregroundStyle(vm.showSidebarSearch || !sessionStore.searchQuery.isEmpty ? Color.primary : Color.secondary)
-            .frame(width: 22, height: 22)
+            .foregroundStyle(vm.showSidebarSearch || !sessionStore.searchQuery.isEmpty ? palette.fgPrimary : palette.fgSecondary)
+            .frame(width: 24, height: 24)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("Search sessions")
         .help("Search sessions")
 
         Button {
@@ -393,18 +440,20 @@ public struct ADEDesktopView: View {
           ZStack(alignment: .topTrailing) {
             Image(systemName: "line.3.horizontal.decrease")
               .font(.system(size: 12))
-              .foregroundStyle(sessionStore.hasActiveFilters ? Color.primary : Color.secondary)
-              .frame(width: 22, height: 22)
+              .foregroundStyle(sessionStore.hasActiveFilters ? palette.accentHero : palette.fgSecondary)
+              .frame(width: 24, height: 24)
               .contentShape(Rectangle())
             if sessionStore.hasActiveFilters {
               Circle()
-                .fill(Color(red: 0.45, green: 0.58, blue: 0.96))
-                .frame(width: 5, height: 5)
+                .fill(palette.accentHero)
+                .frame(width: 6, height: 6)
                 .offset(x: -2, y: 2)
             }
           }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("Filter sessions")
+        .accessibilityValue(sessionStore.hasActiveFilters ? "Active filters applied" : "No filters")
         .help("Filter sessions")
         .popover(isPresented: $vm.showFilterPopover, arrowEdge: .trailing) {
           sessionFilterPopover
@@ -415,11 +464,12 @@ public struct ADEDesktopView: View {
         } label: {
           Image(systemName: "folder.badge.plus")
             .font(.system(size: 12))
-            .foregroundStyle(.secondary)
-            .frame(width: 22, height: 22)
+            .foregroundStyle(palette.fgSecondary)
+            .frame(width: 24, height: 24)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("Switch workspace folder")
         .help("Switch workspace folder")
       }
       .padding(.horizontal, 14)
@@ -446,7 +496,7 @@ public struct ADEDesktopView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .background(Color.white.opacity(0.06))
+        .background(palette.surfaceSubtle)
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
@@ -467,21 +517,23 @@ public struct ADEDesktopView: View {
               HStack(spacing: 6) {
                 Image(systemName: isCollapsed ? "folder" : "folder.fill")
                   .font(.system(size: 11))
-                  .foregroundStyle(group.isActive ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary)
+                  .foregroundStyle(group.isActive ? palette.accentHero : palette.fgSecondary)
                 Text(group.workspace)
                   .font(.system(size: 12.5, weight: group.isActive ? .medium : .regular))
-                  .foregroundStyle(group.isActive ? Color.primary : Color.secondary)
+                  .foregroundStyle(group.isActive ? palette.fgPrimary : palette.fgSecondary)
                   .lineLimit(1)
                 Spacer()
                 Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                   .font(.system(size: 9))
-                  .foregroundStyle(.tertiary)
+                  .foregroundStyle(palette.fgMuted)
               }
               .padding(.horizontal, 8)
               .padding(.vertical, 5)
               .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableButtonStyle())
+            .accessibilityLabel("Workspace \(group.workspace)")
+            .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
 
             if !isCollapsed {
               if group.sessions.isEmpty {
@@ -508,29 +560,50 @@ public struct ADEDesktopView: View {
         .fill(hairlineColor)
         .frame(height: 1)
 
-      // Bottom pinned footer (Settings + ACP·MCP)
-      HStack(spacing: 8) {
+      // Bottom pinned footer (Settings + Theme + Resource + ACP·MCP)
+      HStack(spacing: 6) {
         Button {
           openModelsSheet()
         } label: {
-          HStack(spacing: 7) {
+          HStack(spacing: 6) {
             Image(systemName: "gearshape")
               .font(.system(size: 12.5))
-              .foregroundStyle(.secondary)
+              .foregroundStyle(palette.fgSecondary)
             Text(catalog.currentProvider?.name ?? "Settings")
               .font(.system(size: 12.5))
-              .foregroundStyle(.primary)
+              .foregroundStyle(palette.fgPrimary)
               .lineLimit(1)
             Circle()
-              .fill(client.liveLlmEnabled ? Color.green.opacity(0.85) : Color.orange.opacity(0.85))
+              .fill(client.liveLlmEnabled ? palette.statusSuccess : palette.statusWarning)
               .frame(width: 6, height: 6)
           }
           .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("Settings and API keys")
+        .accessibilityValue(client.liveLlmEnabled ? "Live LLM ready" : "Local mode")
         .help("Models, Providers & API Keys")
 
-        Spacer()
+        Spacer(minLength: 4)
+
+        Button {
+          withAnimation(ADEMotion.enter(reduceMotion: reduceMotion)) {
+            vm.themeMode = vm.themeMode.next
+          }
+        } label: {
+          Image(systemName: vm.themeMode.icon)
+            .font(.system(size: 11.5))
+            .foregroundStyle(palette.fgSecondary)
+            .frame(width: 24, height: 22)
+            .background(palette.surfaceSubtle)
+            .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusSmall))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("Appearance theme")
+        .accessibilityValue(vm.themeMode.label)
+        .accessibilityHint("Cycles between System, Dark, and Light themes")
+        .help("Theme: \(vm.themeMode.label) (click to switch)")
 
         ADEResourceChip(resources: resources, advisor: advisor)
 
@@ -540,22 +613,25 @@ public struct ADEDesktopView: View {
         } label: {
           HStack(spacing: 4) {
             Circle()
-              .fill((protocols.acpRunning || protocols.mcpRunning) ? Color.green.opacity(0.85) : Color.gray)
+              .fill((protocols.acpRunning || protocols.mcpRunning) ? palette.statusSuccess : palette.fgMuted)
               .frame(width: 5, height: 5)
             Text("ACP·MCP")
-              .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-              .foregroundStyle(.secondary)
+              .font(.system(size: 10, weight: .medium, design: .monospaced))
+              .foregroundStyle(palette.fgSecondary)
           }
           .padding(.horizontal, 6)
-          .padding(.vertical, 3)
-          .background(Color.white.opacity(0.05))
-          .clipShape(RoundedRectangle(cornerRadius: 5))
+          .padding(.vertical, 3.5)
+          .background(palette.surfaceSubtle)
+          .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusSmall))
+          .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("ACP and MCP protocol servers")
+        .accessibilityValue((protocols.acpRunning || protocols.mcpRunning) ? "Running" : "Stopped")
         .help("ACP v1 & MCP 2025-03-26 Servers")
       }
-      .padding(.horizontal, 12)
-      .padding(.vertical, 10)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 9)
     }
   }
 
@@ -571,11 +647,11 @@ public struct ADEDesktopView: View {
       HStack(spacing: 8) {
         Image(systemName: icon)
           .font(.system(size: 12.5))
-          .foregroundStyle(active ? Color.primary : Color.secondary)
+          .foregroundStyle(active ? palette.accentHero : palette.fgSecondary)
           .frame(width: 16)
         Text(label)
           .font(.system(size: 13))
-          .foregroundStyle(active ? Color.primary : Color.secondary)
+          .foregroundStyle(active ? palette.fgPrimary : palette.fgSecondary)
         Spacer()
         if spinning {
           ProgressView().controlSize(.mini)
@@ -583,16 +659,19 @@ public struct ADEDesktopView: View {
         if let txt = trailingText {
           Text(txt)
             .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.tertiary)
+            .monospacedDigit()
+            .foregroundStyle(palette.fgMuted)
         }
       }
       .padding(.horizontal, 10)
       .padding(.vertical, 6)
-      .background(active ? Color.white.opacity(0.10) : Color.clear)
+      .background(active ? palette.surfaceActive : Color.clear)
       .clipShape(RoundedRectangle(cornerRadius: 8))
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEPressableButtonStyle())
+    .accessibilityLabel(label)
+    .accessibilityValue(active ? "Selected" : (trailingText ?? ""))
   }
 
   private func groupedSessionsByWorkspace(activeWorkspace: String) -> [(workspace: String, sessions: [ImportedSession], isActive: Bool)] {
@@ -649,10 +728,10 @@ public struct ADEDesktopView: View {
             .font(.caption2.weight(.medium))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
-            .background(sessionStore.selectedSource == nil ? Color.white.opacity(0.16) : Color.white.opacity(0.06))
+            .background(sessionStore.selectedSource == nil ? palette.surfaceActive : palette.surfaceSubtle)
             .clipShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
 
         ForEach(SessionSourceKind.allCases) { src in
           let cnt = counts[src] ?? 0
@@ -666,14 +745,15 @@ public struct ADEDesktopView: View {
                   .foregroundStyle(src.accentColor)
                 Text("\(src.shortBadge) \(cnt)")
                   .font(.caption2)
+                  .monospacedDigit()
                   .lineLimit(1)
               }
               .frame(maxWidth: .infinity)
               .padding(.vertical, 4)
-              .background(sessionStore.selectedSource == src ? src.accentColor.opacity(0.24) : Color.white.opacity(0.06))
+              .background(sessionStore.selectedSource == src ? src.accentColor.opacity(0.24) : palette.surfaceSubtle)
               .clipShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableButtonStyle())
           }
         }
       }
@@ -761,14 +841,18 @@ public struct ADEDesktopView: View {
 
       Text(sess.relativeLastActive())
         .font(.system(size: 10.5))
-        .foregroundStyle(.tertiary)
+        .monospacedDigit()
+        .foregroundStyle(palette.fgMuted)
     }
     .padding(.leading, 22)
     .padding(.trailing, 8)
     .padding(.vertical, 6)
-    .background(selected ? Color.white.opacity(0.10) : Color.clear)
+    .background(selected ? palette.surfaceActive : Color.clear)
     .clipShape(RoundedRectangle(cornerRadius: 8))
     .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(sess.source.displayName) session: \(sess.title)")
+    .accessibilityValue(sess.relativeLastActive())
     .onTapGesture {
       vm.activeMainPanel = "conversation"
       vm.showTouchCanvas = false
@@ -997,14 +1081,14 @@ public struct ADEDesktopView: View {
                   .frame(height: 4)
                   .id("chat-bottom")
               }
-              .frame(maxWidth: 740, alignment: .leading)
+              .frame(maxWidth: ADETypography.proseMaxWidth, alignment: .leading)
               .padding(.horizontal, 28)
               .padding(.vertical, 24)
               .frame(maxWidth: .infinity, alignment: .center)
             }
             .onAppear { proxy.scrollTo("chat-bottom", anchor: .bottom) }
             .onChange(of: client.messages.last?.id) { _, _ in
-              withAnimation(.easeOut(duration: 0.18)) {
+              withAnimation(ADEMotion.enter(reduceMotion: reduceMotion)) {
                 proxy.scrollTo("chat-bottom", anchor: .bottom)
               }
             }
@@ -1016,7 +1100,7 @@ public struct ADEDesktopView: View {
         }
 
         floatingComposer
-          .frame(maxWidth: 740)
+          .frame(maxWidth: ADETypography.proseMaxWidth)
           .padding(.horizontal, 24)
           .padding(.bottom, 16)
           .frame(maxWidth: .infinity, alignment: .center)
@@ -1081,7 +1165,7 @@ public struct ADEDesktopView: View {
           }
         }
         .padding(14)
-        .background(Color.white.opacity(0.035))
+        .background(palette.elevatedSurface)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
 
@@ -1100,7 +1184,7 @@ public struct ADEDesktopView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Color.white.opacity(0.06))
+                    .background(palette.surfaceSubtle)
                     .clipShape(Capsule())
                 }
                 Text(task.prompt)
@@ -1135,7 +1219,7 @@ public struct ADEDesktopView: View {
             }
           }
         }
-        .background(Color.white.opacity(0.035))
+        .background(palette.elevatedSurface)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
       }
@@ -1241,7 +1325,7 @@ public struct ADEDesktopView: View {
         }
       }
       .padding(14)
-      .background(Color.white.opacity(0.035))
+      .background(palette.elevatedSurface)
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
 
@@ -1264,7 +1348,7 @@ public struct ADEDesktopView: View {
                   .foregroundStyle(.secondary)
                   .padding(.horizontal, 5)
                   .padding(.vertical, 1)
-                  .background(Color.white.opacity(0.06))
+                  .background(palette.surfaceSubtle)
                   .clipShape(Capsule())
               }
               Text(sk.description)
@@ -1295,7 +1379,7 @@ public struct ADEDesktopView: View {
           }
         }
       }
-      .background(Color.white.opacity(0.035))
+      .background(palette.elevatedSurface)
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
 
@@ -1337,7 +1421,7 @@ public struct ADEDesktopView: View {
             }
           }
         }
-        .background(Color.white.opacity(0.035))
+        .background(palette.elevatedSurface)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
       }
@@ -1389,7 +1473,7 @@ public struct ADEDesktopView: View {
         }
       }
       .padding(14)
-      .background(Color.white.opacity(0.035))
+      .background(palette.elevatedSurface)
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
 
@@ -1422,7 +1506,7 @@ public struct ADEDesktopView: View {
           .foregroundStyle(.secondary)
       }
       .padding(14)
-      .background(Color.white.opacity(0.035))
+      .background(palette.elevatedSurface)
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
 
@@ -1461,7 +1545,7 @@ public struct ADEDesktopView: View {
           }
         }
       }
-      .background(Color.white.opacity(0.035))
+      .background(palette.elevatedSurface)
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
     }
@@ -1486,7 +1570,7 @@ public struct ADEDesktopView: View {
           HStack(spacing: 12) {
             Image(systemName: "puzzlepiece.extension")
               .font(.system(size: 14))
-              .foregroundStyle(plugin.enabled ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary)
+              .foregroundStyle(plugin.enabled ? palette.accentHero : palette.fgMuted)
               .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
               Text(plugin.title)
@@ -1511,7 +1595,7 @@ public struct ADEDesktopView: View {
           }
         }
       }
-      .background(Color.white.opacity(0.035))
+      .background(palette.elevatedSurface)
       .clipShape(RoundedRectangle(cornerRadius: 12))
       .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
     }
@@ -1619,13 +1703,13 @@ public struct ADEDesktopView: View {
           Spacer(minLength: 80)
           Text(msg.content)
             .font(.system(size: 14))
-            .foregroundStyle(.white)
-            .lineSpacing(3)
+            .foregroundStyle(palette.fgPrimary)
+            .lineSpacing(4)
             .textSelection(.enabled)
             .padding(.horizontal, 15)
             .padding(.vertical, 10)
             .background(userBubbleBg)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusLarge))
             .frame(maxWidth: 540, alignment: .trailing)
         }
       )
@@ -1778,14 +1862,18 @@ public struct ADEDesktopView: View {
         .background(composerBg)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(hairlineColor, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.18), radius: 8, y: 2)
+        .shadow(color: palette.shadowColor, radius: 8, y: 2)
       }
 
       VStack(spacing: 12) {
         TextField("Describe what you want to build, / commands, or @ files", text: $vm.draftPrompt, axis: .vertical)
           .textFieldStyle(.plain)
+          .foregroundStyle(palette.fgPrimary)
           .lineLimit(1...6)
           .font(.system(size: 13.5))
+          .focused($composerFocused)
+          .accessibilityLabel("Prompt composer")
+          .accessibilityHint("Type a prompt, slash command, or @ file reference")
           .onSubmit {
             submitDraftPrompt()
           }
@@ -1801,14 +1889,15 @@ public struct ADEDesktopView: View {
           } label: {
             Image(systemName: "plus")
               .font(.system(size: 12, weight: .medium))
-              .foregroundStyle(.secondary)
-              .frame(width: 26, height: 26)
-              .background(Color.white.opacity(0.07))
+              .foregroundStyle(palette.fgSecondary)
+              .frame(width: 28, height: 28)
+              .background(palette.surfaceHover)
               .clipShape(Circle())
           }
           .menuStyle(.borderlessButton)
           .menuIndicator(.hidden)
           .fixedSize()
+          .accessibilityLabel("Composer actions")
           .help("Workspace & Session Actions")
 
           // Left 2: Permission / mode picker
@@ -1822,14 +1911,16 @@ public struct ADEDesktopView: View {
                 .font(.system(size: 12))
               Image(systemName: "chevron.down")
                 .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(palette.fgMuted)
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(palette.fgSecondary)
             .padding(.horizontal, 7)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEPressableButtonStyle())
+          .accessibilityLabel("Agent mode")
+          .accessibilityValue(modeDisplayLabel(client.activeMode))
           .help("Permission & agent mode")
           .popover(isPresented: $vm.showModePopover, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
@@ -1847,20 +1938,21 @@ public struct ADEDesktopView: View {
                   HStack(spacing: 8) {
                     Image(systemName: client.activeMode == value ? "checkmark" : "")
                       .font(.system(size: 10, weight: .semibold))
+                      .foregroundStyle(palette.accentHero)
                       .frame(width: 12)
                     VStack(alignment: .leading, spacing: 1) {
                       Text(label).font(.system(size: 12.5, weight: .medium))
-                      Text(desc).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                      Text(desc).font(.system(size: 10.5)).foregroundStyle(palette.fgSecondary)
                     }
                     Spacer()
                   }
                   .padding(.horizontal, 8)
                   .padding(.vertical, 6)
-                  .background(client.activeMode == value ? Color.white.opacity(0.08) : Color.clear)
-                  .clipShape(RoundedRectangle(cornerRadius: 6))
+                  .background(client.activeMode == value ? palette.surfaceActive : Color.clear)
+                  .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusSmall))
                   .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ADEPressableButtonStyle())
               }
             }
             .padding(8)
@@ -1878,13 +1970,15 @@ public struct ADEDesktopView: View {
                 Image(systemName: "xmark")
                   .font(.system(size: 8.5, weight: .semibold))
               }
-              .foregroundStyle(Color(red: 0.65, green: 0.74, blue: 0.96))
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(Color(red: 0.36, green: 0.45, blue: 0.68).opacity(0.22))
+              .foregroundStyle(palette.accentHero)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3.5)
+              .background(palette.accentSoftBg)
               .clipShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableButtonStyle())
+            .accessibilityLabel("Active Plan mode chip")
+            .accessibilityHint("Click to switch back to Workspace Write")
             .help("Plan mode active — click to switch to Workspace Write")
           }
 
@@ -1897,16 +1991,18 @@ public struct ADEDesktopView: View {
             HStack(spacing: 5) {
               Text("\(catalog.config.model) \(vm.showReasoning ? "Think" : "Fast")")
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.fgSecondary)
               Image(systemName: "chevron.down")
                 .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(palette.fgMuted)
             }
             .padding(.horizontal, 7)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEPressableButtonStyle())
+          .accessibilityLabel("Model and reasoning selector")
+          .accessibilityValue("\(catalog.config.model), \(vm.showReasoning ? "Thinking enabled" : "Fast mode")")
           .help("Model & reasoning mode")
           .popover(isPresented: $vm.showModelPopover, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1928,7 +2024,7 @@ public struct ADEDesktopView: View {
                 }
                 .contentShape(Rectangle())
               }
-              .buttonStyle(.plain)
+              .buttonStyle(ADEPressableButtonStyle())
             }
             .padding(12)
             .frame(width: 210)
@@ -1941,14 +2037,15 @@ public struct ADEDesktopView: View {
             } label: {
               ZStack {
                 Circle()
-                  .fill(Color.red.opacity(0.85))
+                  .fill(palette.statusDanger)
                   .frame(width: 30, height: 30)
                 Image(systemName: "stop.fill")
                   .font(.system(size: 11, weight: .semibold))
-                  .foregroundStyle(.white)
+                  .foregroundStyle(palette.onAccentSolid)
               }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableButtonStyle())
+            .accessibilityLabel("Stop generating")
             .help("Stop generating")
           } else {
             Button {
@@ -1956,59 +2053,84 @@ public struct ADEDesktopView: View {
             } label: {
               ZStack {
                 Circle()
-                  .fill(canSend ? Color(red: 0.36, green: 0.45, blue: 0.68) : Color.white.opacity(0.10))
+                  .fill(canSend ? palette.accentSolidBg : palette.surfaceActive)
                   .frame(width: 30, height: 30)
                 Image(systemName: "arrow.up")
                   .font(.system(size: 13, weight: .semibold))
-                  .foregroundStyle(canSend ? Color.white : Color.secondary.opacity(0.6))
+                  .foregroundStyle(canSend ? palette.onAccentSolid : palette.fgMuted)
               }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableButtonStyle())
             .disabled(!canSend)
+            .accessibilityLabel("Send message")
+            .accessibilityHint(canSend ? "Sends your prompt" : "Enter a message to enable sending")
             .help("Send message")
           }
         }
       }
       .padding(14)
       .background(composerBg)
-      .clipShape(RoundedRectangle(cornerRadius: 16))
+      .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusLarge))
       .overlay(
-        RoundedRectangle(cornerRadius: 16)
-          .stroke(hairlineColor, lineWidth: 1)
+        RoundedRectangle(cornerRadius: ADETypography.radiusLarge)
+          .stroke(composerFocused ? palette.focusRing : hairlineColor, lineWidth: composerFocused ? 2 : 1)
       )
+      .shadow(color: palette.shadowColor, radius: 6, y: 2)
     }
   }
 
   private func actionCardView(_ card: ADEActionCard) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
+    let isHighRisk = (card.risk == "high" || card.risk == "critical")
+    let riskTint = isHighRisk ? palette.statusDanger : palette.statusInfo
+    let statusIcon: String = {
+      switch card.status {
+      case "approved": return "checkmark.circle.fill"
+      case "denied": return "xmark.circle.fill"
+      default: return "clock.fill"
+      }
+    }()
+    let statusTint: Color = {
+      switch card.status {
+      case "approved": return palette.statusSuccess
+      case "denied": return palette.statusDanger
+      default: return palette.statusWarning
+      }
+    }()
+    return VStack(alignment: .leading, spacing: 8) {
       HStack {
         Label(card.tool.uppercased(), systemImage: "bolt.shield.fill")
           .font(.caption2.bold())
-        Text(card.risk)
-          .font(.caption2)
-          .padding(.horizontal, 6)
-          .padding(.vertical, 2)
-          .background(card.risk == "high" || card.risk == "critical" ? Color.red.opacity(0.2) : Color.blue.opacity(0.15))
-          .clipShape(Capsule())
+          .foregroundStyle(palette.fgPrimary)
+        ADEStatusPill(
+          icon: isHighRisk ? "exclamationmark.triangle.fill" : "shield.fill",
+          label: card.risk.capitalized,
+          tint: riskTint
+        )
         Spacer()
-        Text(card.status.uppercased())
-          .font(.caption2.bold())
-          .foregroundStyle(.secondary)
+        ADEStatusPill(
+          icon: statusIcon,
+          label: card.status.uppercased(),
+          tint: statusTint
+        )
       }
-      Text(card.title).font(.callout)
+      Text(card.title)
+        .font(.callout)
+        .foregroundStyle(palette.fgPrimary)
       if card.status == "pending" {
         HStack {
           Button("Approve") { client.decideCard(id: card.id, approve: true) }
             .buttonStyle(.borderedProminent).controlSize(.small)
+            .accessibilityLabel("Approve \(card.tool) action: \(card.title)")
           Button("Deny") { client.decideCard(id: card.id, approve: false) }
             .buttonStyle(.bordered).controlSize(.small)
+            .accessibilityLabel("Deny \(card.tool) action: \(card.title)")
         }
       }
     }
     .padding(12)
-    .background(.ultraThinMaterial)
-    .clipShape(RoundedRectangle(cornerRadius: 10))
-    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.25)))
+    .background(palette.elevatedSurface)
+    .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusMedium))
+    .overlay(RoundedRectangle(cornerRadius: ADETypography.radiusMedium).stroke(palette.borderStrong, lineWidth: 1))
   }
 
   // MARK: - Right Column: DSH-Style Right Dock Sidebar
@@ -2035,11 +2157,14 @@ public struct ADEDesktopView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
-            .background(vm.rightTab == id ? Color.white.opacity(0.10) : Color.clear)
-            .foregroundStyle(vm.rightTab == id ? Color.primary : Color.secondary)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .background(vm.rightTab == id ? palette.surfaceActive : Color.clear)
+            .foregroundStyle(vm.rightTab == id ? palette.fgPrimary : palette.fgSecondary)
+            .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusSmall))
+            .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEPressableButtonStyle())
+          .accessibilityLabel("\(id) tab")
+          .accessibilityValue(vm.rightTab == id ? "Selected" : "")
           .help(id)
         }
       }
@@ -2154,9 +2279,9 @@ public struct ADEDesktopView: View {
                   Text(s)
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(
-                      s.hasPrefix("+") && !s.hasPrefix("+++") ? Color.green.opacity(0.9)
-                      : (s.hasPrefix("-") && !s.hasPrefix("---") ? Color.red.opacity(0.9)
-                      : (s.hasPrefix("diff --git") || s.hasPrefix("@@") ? Color(red: 0.56, green: 0.65, blue: 0.92) : Color.secondary))
+                      s.hasPrefix("+") && !s.hasPrefix("+++") ? palette.statusSuccess
+                      : (s.hasPrefix("-") && !s.hasPrefix("---") ? palette.statusDanger
+                      : (s.hasPrefix("diff --git") || s.hasPrefix("@@") ? palette.accentHero : palette.fgSecondary))
                     )
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2188,7 +2313,7 @@ public struct ADEDesktopView: View {
                       .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                       .padding(.horizontal, 4)
                       .padding(.vertical, 1)
-                      .background(ev.lane == "Tools" ? Color.orange.opacity(0.20) : (ev.lane == "Model" ? Color.blue.opacity(0.20) : Color.white.opacity(0.10)))
+                      .background(ev.lane == "Tools" ? palette.statusWarning.opacity(0.20) : (ev.lane == "Model" ? palette.statusInfo.opacity(0.20) : palette.surfaceActive))
                       .clipShape(RoundedRectangle(cornerRadius: 3))
                     VStack(alignment: .leading, spacing: 1) {
                       Text("T\(ev.turnIndex) · \(ev.label)").font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -2427,7 +2552,7 @@ public struct ADEDesktopView: View {
               } label: {
                 HStack(spacing: 8) {
                   Image(systemName: catalog.selectedModelId == m.id ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(catalog.selectedModelId == m.id ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(catalog.selectedModelId == m.id ? palette.accentHero : palette.fgSecondary)
                   VStack(alignment: .leading, spacing: 2) {
                     Text(m.id).font(.system(.callout, design: .monospaced).bold())
                     HStack(spacing: 6) {
@@ -2450,11 +2575,23 @@ public struct ADEDesktopView: View {
       }
 
       Divider()
-      HStack {
+      HStack(spacing: 12) {
+        Text("Appearance")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(palette.fgSecondary)
+        Picker("Appearance", selection: $vm.themeMode) {
+          ForEach(ADEThemeMode.allCases) { mode in
+            Text(mode.label).tag(mode)
+          }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 210)
+        .accessibilityLabel("Appearance theme mode")
+        Spacer()
         Text("Default config: ~/.config/alien-harness-desktop/config.json")
           .font(.caption2)
-          .foregroundStyle(.secondary)
-        Spacer()
+          .foregroundStyle(palette.fgMuted)
         Button("Cancel") { vm.showModelsSheet = false }
         Button("Save & Apply") {
           let pid = catalog.selectedProviderId

@@ -191,6 +191,9 @@ private enum MDParser {
 
 public struct ADEMarkdownView: View {
   let text: String
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   public init(text: String) {
     self.text = text
@@ -204,6 +207,7 @@ public struct ADEMarkdownView: View {
         case .heading(let level, let title, _):
           inlineText(title)
             .font(level == 1 ? .title2.bold() : (level == 2 ? .title3.bold() : .headline))
+            .foregroundStyle(palette.fgPrimary)
             .padding(.top, level <= 2 ? 6 : 3)
             .textSelection(.enabled)
 
@@ -216,11 +220,12 @@ public struct ADEMarkdownView: View {
         case .blockquote(let q, _):
           HStack(alignment: .top, spacing: 10) {
             RoundedRectangle(cornerRadius: 2)
-              .fill(Color.accentColor.opacity(0.6))
+              .fill(palette.accentHero.opacity(0.85))
               .frame(width: 3)
             inlineText(q)
               .font(.callout)
-              .foregroundStyle(.secondary)
+              .lineSpacing(ADETypography.bodyLineSpacing - 1)
+              .foregroundStyle(palette.fgSecondary)
               .textSelection(.enabled)
           }
           .padding(.vertical, 2)
@@ -229,22 +234,25 @@ public struct ADEMarkdownView: View {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(marker)
               .font(.system(.callout, design: marker == "•" ? .default : .monospaced).bold())
-              .foregroundStyle(.secondary)
+              .monospacedDigit()
+              .foregroundStyle(palette.fgMuted)
               .frame(minWidth: 14, alignment: .trailing)
             inlineText(body)
               .font(.body)
-              .lineSpacing(3)
+              .foregroundStyle(palette.fgPrimary)
+              .lineSpacing(ADETypography.bodyLineSpacing)
               .textSelection(.enabled)
           }
 
         case .paragraph(let p, _):
           inlineText(p)
             .font(.body)
-            .lineSpacing(4)
+            .foregroundStyle(palette.fgPrimary)
+            .lineSpacing(ADETypography.bodyLineSpacing)
             .textSelection(.enabled)
 
         case .divider:
-          Divider().padding(.vertical, 4)
+          Divider().overlay(palette.borderSubtle).padding(.vertical, 4)
         }
       }
     }
@@ -267,6 +275,9 @@ private struct ADECodeBlockCard: View {
   let lang: String
   let code: String
   @Bindable private var copyState = CopyFlagBox.shared
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   var body: some View {
     let key = "\(lang):\(code.hashValue)"
@@ -275,7 +286,7 @@ private struct ADECodeBlockCard: View {
       HStack {
         Text(lang.isEmpty ? "code" : lang)
           .font(.system(.caption2, design: .monospaced).bold())
-          .foregroundStyle(.secondary)
+          .foregroundStyle(palette.fgMuted)
         Spacer()
         Button {
           NSPasteboard.general.clearContents()
@@ -287,30 +298,34 @@ private struct ADECodeBlockCard: View {
             Text(isCopied ? "Copied" : "Copy")
           }
           .font(.caption2)
-          .foregroundStyle(isCopied ? Color.green : Color.secondary)
+          .foregroundStyle(isCopied ? palette.statusSuccess : palette.fgSecondary)
+          .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel(isCopied ? "Code copied" : "Copy code block")
+        .accessibilityHint("Copies this code snippet to the clipboard")
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 6)
-      .background(Color.white.opacity(0.05))
+      .background(palette.codeHeaderSurface)
 
-      Divider().opacity(0.28)
+      Rectangle().fill(palette.borderSubtle).frame(height: 1)
 
       ScrollView(.horizontal, showsIndicators: true) {
         Text(code)
           .font(.system(size: 12.5, design: .monospaced))
-          .lineSpacing(3)
+          .foregroundStyle(palette.fgPrimary)
+          .lineSpacing(4)
           .textSelection(.enabled)
           .padding(12)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
-    .background(Color.white.opacity(0.04))
-    .clipShape(RoundedRectangle(cornerRadius: 10))
+    .background(palette.codeSurface)
+    .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusMedium))
     .overlay(
-      RoundedRectangle(cornerRadius: 10)
-        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+      RoundedRectangle(cornerRadius: ADETypography.radiusMedium)
+        .stroke(palette.borderSubtle, lineWidth: 1)
     )
   }
 }
@@ -335,6 +350,9 @@ final class CopyFlagBox {
 private struct ADETableView: View {
   let headers: [String]
   let rows: [[String]]
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   var body: some View {
     ScrollView(.horizontal, showsIndicators: false) {
@@ -343,17 +361,18 @@ private struct ADETableView: View {
           ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
             Text(h)
               .font(.caption.bold())
+              .foregroundStyle(palette.fgPrimary)
               .padding(.horizontal, 12)
               .padding(.vertical, 7)
               .frame(maxWidth: .infinity, alignment: .leading)
           }
         }
-        .background(Color.white.opacity(0.05))
+        .background(palette.codeHeaderSurface)
 
         ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
           GridRow {
             Rectangle()
-              .fill(Color.white.opacity(0.08))
+              .fill(palette.borderSubtle)
               .frame(height: 1)
               .gridCellColumns(max(1, headers.count))
           }
@@ -372,32 +391,38 @@ private struct ADETableView: View {
                 }
               }
               .font(.caption)
+              .monospacedDigit()
+              .foregroundStyle(palette.fgPrimary)
               .textSelection(.enabled)
               .padding(.horizontal, 12)
               .padding(.vertical, 7)
               .frame(maxWidth: .infinity, alignment: .leading)
             }
           }
-          .background(rIdx % 2 == 1 ? Color.white.opacity(0.02) : Color.clear)
+          .background(rIdx % 2 == 1 ? palette.surfaceSubtle : Color.clear)
         }
       }
-      .background(Color.white.opacity(0.03))
-      .clipShape(RoundedRectangle(cornerRadius: 8))
+      .background(palette.codeSurface)
+      .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusMedium))
       .overlay(
-        RoundedRectangle(cornerRadius: 8)
-          .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        RoundedRectangle(cornerRadius: ADETypography.radiusMedium)
+          .stroke(palette.borderSubtle, lineWidth: 1)
       )
     }
   }
 }
 
-// MARK: - DSH Collapsible Thinking Disclosure
+// MARK: - Collapsible Thinking Disclosure
 
 public struct ADEThinkingDisclosure: View {
   let reasoning: String
   let isStreaming: Bool
   let isExpanded: Bool
   let onToggle: () -> Void
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   public init(reasoning: String, isStreaming: Bool, isExpanded: Bool, onToggle: @escaping () -> Void) {
     self.reasoning = reasoning
@@ -408,36 +433,43 @@ public struct ADEThinkingDisclosure: View {
 
   public var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Button(action: onToggle) {
+      Button {
+        withAnimation(ADEMotion.enter(reduceMotion: reduceMotion)) {
+          onToggle()
+        }
+      } label: {
         HStack(spacing: 5) {
           if isStreaming {
             ProgressView().controlSize(.mini)
             Text("Thinking...")
               .font(.system(size: 12.5))
-              .foregroundStyle(.secondary)
+              .foregroundStyle(palette.fgSecondary)
           } else {
             Text("Thought for a while")
               .font(.system(size: 12.5))
-              .foregroundStyle(.secondary)
+              .foregroundStyle(palette.fgSecondary)
           }
           Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
             .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(palette.fgMuted)
           Spacer()
         }
         .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableButtonStyle())
+      .accessibilityLabel(isStreaming ? "Thinking in progress" : "Reasoning disclosure")
+      .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+      .accessibilityHint("Toggles the assistant reasoning summary")
 
       if isExpanded {
         HStack(alignment: .top, spacing: 10) {
           RoundedRectangle(cornerRadius: 1)
-            .fill(Color.white.opacity(0.16))
-            .frame(width: 1.5)
+            .fill(palette.borderStrong)
+            .frame(width: 2)
           Text(reasoning)
             .font(.system(size: 12.5))
-            .foregroundStyle(.secondary)
-            .lineSpacing(3)
+            .foregroundStyle(palette.fgSecondary)
+            .lineSpacing(4)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -445,20 +477,24 @@ public struct ADEThinkingDisclosure: View {
         .padding(.vertical, 2)
       }
 
-      Divider()
-        .background(Color.white.opacity(0.08))
-        .opacity(0.28)
+      Rectangle()
+        .fill(palette.borderSubtle)
+        .frame(height: 1)
     }
   }
 }
 
-// MARK: - DSH Inline Tool Call Tree
+// MARK: - Inline Tool Call Tree
 
 public struct ADEToolCallListView: View {
   let toolCalls: [ADEToolCallStep]
   let expandedIds: Set<String>
   let onToggle: (String) -> Void
   @State private var groupExpanded = false
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   public init(toolCalls: [ADEToolCallStep], expandedIds: Set<String>, onToggle: @escaping (String) -> Void) {
     self.toolCalls = toolCalls
@@ -474,21 +510,26 @@ public struct ADEToolCallListView: View {
     VStack(alignment: .leading, spacing: 3) {
       if shouldFoldByDefault {
         Button {
-          groupExpanded.toggle()
+          withAnimation(ADEMotion.enter(reduceMotion: reduceMotion)) {
+            groupExpanded.toggle()
+          }
         } label: {
           HStack(spacing: 5) {
             Text("Worked · \(toolCalls.count) steps")
               .font(.system(size: 12))
-              .foregroundStyle(.secondary)
+              .monospacedDigit()
+              .foregroundStyle(palette.fgSecondary)
             Image(systemName: groupExpanded ? "chevron.down" : "chevron.right")
               .font(.system(size: 9.5, weight: .medium))
-              .foregroundStyle(.tertiary)
+              .foregroundStyle(palette.fgMuted)
             Spacer()
           }
           .padding(.vertical, 2)
           .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("Tool steps group")
+        .accessibilityValue("\(toolCalls.count) steps, \(groupExpanded ? "expanded" : "collapsed")")
       }
 
       if !shouldFoldByDefault || groupExpanded {
@@ -497,7 +538,9 @@ public struct ADEToolCallListView: View {
           VStack(alignment: .leading, spacing: 4) {
             Button {
               if !step.output.isEmpty {
-                onToggle(step.id)
+                withAnimation(ADEMotion.enter(reduceMotion: reduceMotion)) {
+                  onToggle(step.id)
+                }
               }
             } label: {
               HStack(spacing: 7) {
@@ -505,21 +548,21 @@ public struct ADEToolCallListView: View {
                   if step.status == "running" {
                     ProgressView().controlSize(.mini)
                   } else if step.status == "error" {
-                    Image(systemName: "xmark.circle").foregroundStyle(Color.red.opacity(0.85))
+                    Image(systemName: "xmark.circle").foregroundStyle(palette.statusDanger)
                   } else {
-                    Image(systemName: "checkmark.circle").foregroundStyle(Color.green.opacity(0.75))
+                    Image(systemName: "checkmark.circle").foregroundStyle(palette.statusSuccess)
                   }
                 }
                 .font(.system(size: 11))
 
                 Text(step.name)
                   .font(.system(size: 12, weight: .medium, design: .monospaced))
-                  .foregroundStyle(.secondary)
+                  .foregroundStyle(palette.fgSecondary)
 
                 if !step.argsSummary.isEmpty {
                   Text(step.argsSummary)
                     .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
                 }
 
@@ -528,27 +571,33 @@ public struct ADEToolCallListView: View {
                 if !step.output.isEmpty {
                   Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(palette.fgMuted)
                 }
               }
               .padding(.horizontal, 2)
               .padding(.vertical, 3)
               .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ADEPressableButtonStyle())
+            .accessibilityLabel("Tool call \(step.name)")
+            .accessibilityValue(step.status)
 
             if expanded && !step.output.isEmpty {
               ScrollView(.horizontal, showsIndicators: false) {
                 Text(step.output)
                   .font(.system(size: 11.5, design: .monospaced))
-                  .foregroundStyle(.secondary)
+                  .foregroundStyle(palette.fgSecondary)
                   .textSelection(.enabled)
                   .padding(10)
                   .frame(maxWidth: .infinity, alignment: .leading)
               }
               .frame(maxHeight: 200)
-              .background(Color.white.opacity(0.035))
-              .clipShape(RoundedRectangle(cornerRadius: 8))
+              .background(palette.codeSurface)
+              .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusSmall))
+              .overlay(
+                RoundedRectangle(cornerRadius: ADETypography.radiusSmall)
+                  .stroke(palette.borderSubtle, lineWidth: 1)
+              )
               .padding(.leading, 18)
             }
           }
@@ -558,7 +607,7 @@ public struct ADEToolCallListView: View {
   }
 }
 
-// MARK: - DSH Assistant Action Strip
+// MARK: - Assistant Action Strip
 
 public struct ADEAssistantActionStrip: View {
   let msg: ADEChatMessage
@@ -566,6 +615,9 @@ public struct ADEAssistantActionStrip: View {
   let onCopy: () -> Void
   let onQuote: () -> Void
   let onRetry: (() -> Void)?
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   public init(
     msg: ADEChatMessage,
@@ -589,9 +641,11 @@ public struct ADEAssistantActionStrip: View {
           Text(isCopied ? "Copied" : "Copy")
         }
         .font(.system(size: 11.5))
-        .foregroundStyle(isCopied ? Color.green.opacity(0.9) : Color.secondary)
+        .foregroundStyle(isCopied ? palette.statusSuccess : palette.fgSecondary)
+        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableButtonStyle())
+      .accessibilityLabel(isCopied ? "Response copied" : "Copy response")
 
       Button(action: onQuote) {
         HStack(spacing: 4) {
@@ -599,9 +653,11 @@ public struct ADEAssistantActionStrip: View {
           Text("Quote")
         }
         .font(.system(size: 11.5))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(palette.fgSecondary)
+        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
+      .buttonStyle(ADEPressableButtonStyle())
+      .accessibilityLabel("Quote response into composer")
 
       if let onRetry = onRetry {
         Button(action: onRetry) {
@@ -610,9 +666,11 @@ public struct ADEAssistantActionStrip: View {
             Text("Retry")
           }
           .font(.system(size: 11.5))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(palette.fgSecondary)
+          .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ADEPressableButtonStyle())
+        .accessibilityLabel("Retry last prompt")
       }
 
       Spacer()
@@ -629,14 +687,15 @@ public struct ADEAssistantActionStrip: View {
         }()
         Text(metaText)
           .font(.system(size: 11, design: .monospaced))
-          .foregroundStyle(.tertiary)
+          .monospacedDigit()
+          .foregroundStyle(palette.fgMuted)
       }
     }
     .padding(.top, 2)
   }
 }
 
-// MARK: - DSH Welcome Empty State Hero
+// MARK: - Welcome Empty State Hero
 
 public struct ADEEmptyChatHero: View {
   let workspaceName: String
@@ -644,6 +703,9 @@ public struct ADEEmptyChatHero: View {
   let agulPureAlien: Bool
   let liveLlmReady: Bool
   let onSelectStarter: (String) -> Void
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   public init(
     workspaceName: String,
@@ -663,19 +725,20 @@ public struct ADEEmptyChatHero: View {
     VStack(spacing: 18) {
       ZStack {
         Circle()
-          .fill(Color(red: 0.36, green: 0.44, blue: 0.72).opacity(0.18))
+          .fill(palette.accentSoftBg)
           .frame(width: 46, height: 46)
         Image(systemName: "cpu.fill")
           .font(.system(size: 20, weight: .medium))
-          .foregroundStyle(Color(red: 0.56, green: 0.65, blue: 0.92))
+          .foregroundStyle(palette.accentHero)
       }
 
       VStack(spacing: 5) {
         Text("Alien Harness")
           .font(.title2.weight(.semibold))
+          .foregroundStyle(palette.fgPrimary)
         Text("\(workspaceName) · \(modelLabel)")
           .font(.system(size: 12.5))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(palette.fgSecondary)
       }
 
       LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
@@ -718,24 +781,26 @@ public struct ADEEmptyChatHero: View {
       HStack(alignment: .top, spacing: 10) {
         Image(systemName: icon)
           .font(.system(size: 13))
-          .foregroundStyle(Color.secondary)
+          .foregroundStyle(palette.accentHero)
           .frame(width: 18)
           .padding(.top, 1)
         VStack(alignment: .leading, spacing: 2) {
-          Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
-          Text(subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
+          Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(palette.fgPrimary)
+          Text(subtitle).font(.system(size: 11.5)).foregroundStyle(palette.fgSecondary).lineLimit(2)
         }
         Spacer()
       }
       .padding(12)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Color.white.opacity(0.035))
-      .clipShape(RoundedRectangle(cornerRadius: 12))
+      .background(palette.elevatedSurface)
+      .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusMedium))
       .overlay(
-        RoundedRectangle(cornerRadius: 12)
-          .stroke(Color.white.opacity(0.08), lineWidth: 1)
+        RoundedRectangle(cornerRadius: ADETypography.radiusMedium)
+          .stroke(palette.borderSubtle, lineWidth: 1)
       )
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEPressableButtonStyle())
+    .accessibilityLabel(title)
+    .accessibilityHint(subtitle)
   }
 }
