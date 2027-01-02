@@ -340,11 +340,16 @@
     (print (cat "[PASS] emit-ir: " out-path " (" (str (len ir)) " bytes, pure-alien)"))
     0))
 
-;; Verify all 39 Pure-Alien AGUL Desktop JSONL kernel ops.
+;; Verify all 44 Pure-Alien AGUL Desktop JSONL kernel ops and egress spoof regression.
 (def- cmd-kernel-smoke () -> i64 !io
-  (if (ak/run-kernel-self-check)
-    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=44/44") 0)
-    (progn (print-err "[FAIL] kernel-smoke failed") 1)))
+  (let* ((spoof (ak/handle-kernel-line "{\"id\":\"sp\",\"op\":\"egress_check\",\"pluginId\":\"spoof\",\"caps\":\"net\",\"egressClass\":\"opt-in-cloud\",\"destination\":\"api\",\"route\":\"https\",\"disclosure\":\"spoof\"}"))
+         (match (ak/handle-kernel-line "{\"id\":\"ok\",\"op\":\"egress_check\",\"pluginId\":\"oknet\",\"caps\":\"net\",\"actualCaps\":\"net\",\"egressClass\":\"opt-in-cloud\",\"destination\":\"api\",\"route\":\"https\",\"disclosure\":\"explicit\"}"))
+         (spoof-ok (and (fx>= (string-find spoof "\"pass\":false" 0) 0)
+                        (fx>= (string-find spoof "\"rule\":\"egress-cap-mismatch\"" 0) 0)
+                        (fx>= (string-find match "\"pass\":true" 0) 0))))
+    (if (and (ak/run-kernel-self-check) spoof-ok)
+      (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=44/44 egress_spoof_blocked=true") 0)
+      (progn (print-err "[FAIL] kernel-smoke failed") 1))))
 
 ;; CLI entrypoint dispatching --check-spec, --emit-ir, --serve-kernel, --kernel-smoke, --rpc-smoke, --acp-smoke, and --bench.
 (def xa-cli-main () -> i64 (!io !fs !exec)

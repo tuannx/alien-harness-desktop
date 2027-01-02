@@ -1,5 +1,5 @@
 ALIEN_DIR ?= /Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien
-HARNESS_BIN ?= /Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness
+HARNESS_BIN ?= $(shell if [ -x /Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness-v0.10.0 ]; then echo /Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness-v0.10.0; else echo /Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness; fi)
 AGUL_DESKTOP_DIST ?= /Users/tonynguyen/.gemini/antigravity/scratch/Adaptive-Generative-UI-Library-AGUL/packages/desktop/dist/index.js
 AGUL_DESKTOP_ALIEN_DIR ?= /Users/tonynguyen/.gemini/antigravity/scratch/Adaptive-Generative-UI-Library-AGUL/packages/desktop/alien
 DSH_INVENTORY ?= /Users/tonynguyen/.gemini/antigravity/brain/1a51ee96-08db-46cb-8b26-e3f5e0eb83f7/scratch/dsh_392_inventory.json
