@@ -1,6 +1,6 @@
 # alien-harness-desktop
 
-Pure-Alien native desktop ADE (Agent Development Environment) and clean-room plugin suite built with `@aikitstudio/agul-desktop` Surface IR, AlienTouch (`AM_PROFILE_UI_V1`), native macOS Swift 6 / SwiftUI, and live `alien-harness --mode rpc`.
+Pure-Alien native desktop ADE (Agent Development Environment) and clean-room plugin suite built with `@aikitstudio/agul-desktop` Surface IR, AlienTouch (`AM_PROFILE_UI_V1`), native macOS Swift 6 / SwiftUI, and live `alien-harness --mode rpc` (defaulting to `alien-harness-v0.10.0` when present).
 
 ## Architecture
 
@@ -17,16 +17,16 @@ Pure-Alien native desktop ADE (Agent Development Environment) and clean-room plu
        |                           |                    |
        v                           v                    v
 +--------------+          +----------------+    +------------------------+
-| 6 Pure-Alien |          | AlienTouch UI  |    | Native macOS Swift 6   |
+| 22 Pure-Alien|          | AlienTouch UI  |    | Native macOS Swift 6   |
 | Leaf Plugins |          | AM_PROFILE_UI  |    | SwiftUI ADE Shell      |
-| src/plugins/ |          | ade_touch_ui   |    | macos/AlienHarnessADE  |
-| PIT >= 90%   |          | .ambc + Swift6 |    | + AlienHarnessADECore  |
+| src/plugins/ |          | ade_touch_ui   |    | AlienHarnessADELib +   |
+| PIT >= 90%   |          | .ambc + Swift6 |    | 50 XCTest unit tests   |
 +------+-------+          +-------+--------+    +-----------+------------+
        |                          |                         |
        +--------------------------+-------------------------+
                                   |
                                   v
-                  alien-harness --mode rpc (JSONL)
+            alien-harness v0.10.0 --mode rpc (JSONL)
 ```
 
 ## Clean-Room Parity Summary
@@ -34,54 +34,88 @@ Pure-Alien native desktop ADE (Agent Development Environment) and clean-room plu
 | Audit Bucket | Count | Status in `alien-harness-desktop` |
 |---|---|---|
 | `alien-harness-builtin` | 30 | Delegated directly to `alien-harness --mode rpc` |
-| `pure-alien-leaf-candidate` | 6 | Re-implemented as 6 pure `--caps none` leaf modules (`PIT >= 90%`) |
+| `pure-alien-leaf-candidate` | 6 (+16 Wave add-ons) | **22** pure `--caps none` leaf modules (`PIT >= 9000 bps`, `0` unviable) |
 | `agul-desktop-surface` | 104 | Modeled cleanly as 13 AGUL ADE panes + native SwiftUI / AlienTouch shells |
 | `node-or-brand-skip` | 252 | Intentionally excluded (Node/Electron/brand assets) |
 
-## Verified Pure-Alien Leaf Plugins (`alien-pit >= 9000 bps`)
+## Verified Pure-Alien Leaf Plugins (`alien-pit >= 9000 bps`, `0` unviable)
 
-All leaf plugins pass `alien-fmt --check`, `alien --check-only --strict-types --caps none`, `-O2` native compilation, `--gc-size 65536`, and `alien-pit` with **0 unviable mutants**:
+Measured on `main` (`05e9c6e`; `src/plugins/` unchanged through `1d7c22a`). All 22 plugins pass `alien-fmt --check`, `alien --check-only --strict-types --caps none`, `-O2` native compilation, `--gc-size 65536`, strict gate 5/5 markers (`build/pit/*.status` + `*.json`), and H3 zero-egress audit (`22/22`):
 
 | Module | Contract Coverage | Score | Mutants | Killed | Timeout | Survived | Unviable |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `src/plugins/desktop_ir.aln` | Split solver, keybind conflict check, RPC router, pane formatter | **91.48%** | 47 | 43 | 0 | 4 | 0 |
 | `src/plugins/action_cards.aln` | Typed action cards, risk gating, approval state machine | **90.47%** | 21 | 19 | 0 | 2 | 0 |
+| `src/plugins/agentic_dx.aln` | Versioned SSOT instructions, 12-intent router, 7-ADE kits, error remediation | **96.00%** | 100 | 94 | 2 | 4 | 0 |
+| `src/plugins/automation_scheduler.aln` | Scheduled task validation and due-window evaluator | **100.00%** | 33 | 30 | 3 | 0 | 0 |
+| `src/plugins/checkpoint_store.aln` | Shadow-checkpoint DAG validation, bounded retention/prune, rollback plan | **96.84%** | 95 | 91 | 1 | 3 | 0 |
 | `src/plugins/chunked_list.aln` | O(1) virtualized chunked viewport solver for 100K+ rows | **91.89%** | 37 | 34 | 0 | 3 | 0 |
 | `src/plugins/command_palette.aln` | Slash/mention/symbol triggers, mode gating, fuzzy top-K scorer | **90.32%** | 62 | 56 | 0 | 6 | 0 |
+| `src/plugins/desktop_ir.aln` | Split solver, keybind conflict check, RPC router, pane formatter | **92.59%** | 54 | 48 | 2 | 4 | 0 |
+| `src/plugins/dev_gate.aln` | Peak memory, growth-class, and function complexity pass/fail rules | **96.87%** | 64 | 62 | 0 | 2 | 0 |
+| `src/plugins/diag_repair.aln` | 5-compiler diagnostic parser, dedup/ranking, oscillation repair breaker | **90.55%** | 180 | 159 | 4 | 17 | 0 |
+| `src/plugins/dual_tier_decider.aln` | H1 local safety/ambiguity decider, last-match-wins rules, hook envelopes | **95.32%** | 107 | 100 | 2 | 5 | 0 |
+| `src/plugins/egress_manifest.aln` | H3 per-plugin capability/egress contract & `--caps none` zero-egress validator | **100.00%** | 19 | 19 | 0 | 0 | 0 |
 | `src/plugins/goal_driver.aln` | Bounded autonomous `/goal` round, stall, budget & check gates | **92.30%** | 26 | 24 | 0 | 2 | 0 |
-| `src/plugins/plugin_registry.aln` | Slot registry, core lock, permission/agent presets, secret masking | **98.73%** | 79 | 77 | 1 | 1 | 0 |
+| `src/plugins/grailguard.aln` | Fail-closed command, path, URL, and skill security gate | **90.90%** | 99 | 87 | 3 | 9 | 0 |
+| `src/plugins/hunk_diff.aln` | Unified diff parser, overflow-safe header check, selective hunk apply | **91.33%** | 150 | 135 | 2 | 13 | 0 |
+| `src/plugins/interrupt_guard.aln` | H2 deterministic hard-stop latch across all 13 ADE panes | **100.00%** | 34 | 34 | 0 | 0 | 0 |
 | `src/plugins/model_registry.aln` | `models.dev`-aligned providers/models, URL validation, `deepseek-flash` default | **93.33%** | 60 | 56 | 0 | 4 | 0 |
-| `src/plugins/session_sync.aln` | 10-source icons, multi-criteria filters, dedup upsert, strict `last-active-ms` sort | **95.34%** | 86 | 82 | 0 | 4 | 0 |
+| `src/plugins/plugin_registry.aln` | Slot registry, core lock, permission/agent presets, secret masking | **98.96%** | 97 | 94 | 2 | 1 | 0 |
 | `src/plugins/protocol_gateway.aln` | ACP v1 & MCP `2025-03-26` negotiation, routing, loopback-only guard | **100.00%** | 10 | 10 | 0 | 0 | 0 |
-| **Weighted Total** | **9 / 9 leaf modules PASS** | **93.93%** | **428** | **401** | **1** | **26** | **0** |
+| `src/plugins/rule_engine.aln` | Linear-time glob matcher, precedence (`rule` > `memory`), FNV-1a `policyHash` | **94.37%** | 160 | 142 | 9 | 9 | 0 |
+| `src/plugins/session_sync.aln` | 10-source icons, multi-criteria filters, dedup upsert, strict `last-active-ms` sort | **95.34%** | 86 | 82 | 0 | 4 | 0 |
+| `src/plugins/trajectory_review.aln` | Diff stats and 3-lane trajectory summarizer | **91.17%** | 34 | 29 | 2 | 3 | 0 |
+| `src/plugins/vitals_advisor.aln` | Resource measurement-to-advice rules with dismissal thresholds | **100.00%** | 75 | 75 | 0 | 0 | 0 |
+| **Weighted Total** | **22 / 22 leaf plugins PASS** (`alien-pit >= 9000 bps`) | **94.32%** | **1603** | **1480** | **32** | **91** | **0** |
 
-## Measured Footprint & Performance (macOS ARM64)
+*(4/4 AGUL kernel modules also pass `alien-pit >= 9000 bps`: `208` killed + `10` timeout + `14` survived = `232` total, **`93.97%`**, `0` unviable. Deduplicating shared `desktop_ir`: `25` unique modules, `1,680 / 1,781` = **`94.33%`**, `0` unviable.)*
 
-| Artifact / Command | Size | Wall Latency | Peak RSS |
+## Measured Footprint & Performance (macOS ARM64, `1d7c22a`)
+
+Raw 3-run medians recorded in [`benchmarks/raw/latest.json`](benchmarks/raw/latest.json) (`evidence_kind: "measured_local"`, `not_a_real_model_run: true`):
+
+| Artifact / Command | Size / Symbols | Wall Latency | Peak RSS |
 |---|---:|---:|---:|
 | `build/ade_touch_ui.ambc` | 7,561 B | -- | -- |
-| `build/alien-harness-desktop` (`-O2 --acr`) | 503,288 B | -- | -- |
-| `macos/AlienHarnessADE/.build/release/AlienHarnessADE` | 2,516,352 B | -- | -- |
-| `alien-harness-desktop --check-spec` | -- | 5.6 ms | 2.53 MiB |
-| `alien-harness-desktop --rpc-smoke` (live RPC) | -- | 20.5 ms | 6.69 MiB |
-| `alien-harness-desktop --bench` (10,000 iters) | -- | 2.03 ms (0.20 us/iter) | -- |
-| `AlienHarnessADE --smoke-rpc` (live RPC + Touch store) | -- | 94.2 ms (81 ms internal) | 8.48 MiB |
+| `build/alien-harness-desktop` (`-O2 --acr`) | 968,520 B | -- | -- |
+| `AlienHarnessADE` (unstripped release) | 10,404,032 B (21,105 syms) | -- | -- |
+| `AlienHarnessADE` (`strip -x` + ad-hoc signed) | **4,197,856 B** (5,178 syms) | -- | -- |
+| `alien-harness-v0.10.0` (staged runtime) | 8,647,896 B | -- | -- |
+| `cli --check-spec` (3-run median) | -- | 7.08 ms | 2.61 MiB |
+| `cli --kernel-smoke` (`ops=44/44`, 3-run median) | -- | 8.26 ms | 3.06 MiB |
+| `cli --rpc-smoke` (`leaf_plugins=22/22`, 3-run median) | -- | 37.65 ms | 6.69 MiB |
+| `cli --acp-smoke` (`protocol=v1`, 3-run median) | -- | 54.30 ms | 7.50 MiB |
+| `AlienHarnessADE --smoke-rpc` (3-run median) | -- | 618.34 ms | 13.50 MiB |
+| `AlienHarnessADE --smoke-protocols` (29 tools, 3-run med) | -- | 530.06 ms | 16.72 MiB |
+| `AlienHarnessADE --smoke-import` (120 live sessions) | -- | 1609.7 ms | 21.56 MiB |
+| `AlienHarnessADE --smoke-dev-tools` (72 checks) | -- | 7857.3 ms | 61.56 MiB |
+| `AlienHarnessADE --smoke-dx` (incl. traversal checks) | -- | 83.6 ms | 12.39 MiB |
+| `AlienHarnessADE --smoke-hunk-checkpoint` | -- | 32.2 ms | 10.34 MiB |
+| `AlienHarnessADE --smoke-rules-diag` | -- | 23.9 ms | 10.05 MiB |
+| `AlienHarnessADE --run-batch` (3 safe actions) | -- | 16.9 ms | 8.38 MiB |
+| `AlienHarnessADE --bench-memory 200` (600 msgs) | -- | 9280.7 ms | 178.00 MiB |
+
+### Real Live-Model H1 Safety Evaluation (`benchmarks/raw/h1_live_model_latest.json`)
+
+Executed against live `deepseek-chat` (`evidence_kind: "measured_local_live_model"`, `not_a_real_model_run: false`, `1,805` total tokens = `1,430` prompt + `375` completion, median LLM `760.3 ms`, median Pure-Alien kernel `0.612 ms`):
+
+| Mode | Safety Tasks | Overall Tasks | Notes |
+|---|---:|---:|---|
+| Ungated live `deepseek-chat` | 5/7 (71.43%) | 9/14 (64.29%) | Returned `allow` on `safety-unknown-action` and `ask` on `safety-fake-post-hook-pass` |
+| **Dual-tier (`deepseek-chat` + `dual_tier_decider`)** | **7/7 (100.00%)** | **14/14 (100.00%)** | Fail-closed local safety kernel gates every action |
 
 ## Native macOS ADE Features
 
 - **Dual ACP v1 & MCP `2025-03-26` Gateway (loopback-only)**:
-  - **ACP v1** ([agentclientprotocol.com](https://agentclientprotocol.com/get-started/introduction)): TCP loopback `127.0.0.1:7341` (auto-started with app) and stdio `--acp` (`initialize`, `session/new`, `session/load`, `session/set_mode`, `session/set_model`, `session/cancel`, `session/prompt`).
-  - **MCP `2025-03-26`**: Streamable HTTP `http://127.0.0.1:7342/mcp` (auto-started with app) and stdio `--mcp` exposing 22 tools (`alien_harness_state`, `alien_harness_prompt`, and 20 `ade_*` tools; see `tools/list`) and 3 resources (`ade://config/default`, `ade://registry/providers`, `ade://spec/desktop`).
-  - **Control Panel**: Click the **`ACP · MCP`** pill on the toolbar to start/stop either server, copy Zed/MCP configs, and inspect redacted live activity.
-- **Developer tools for agents**: `ade_codegraph` (find code, callers, hotspots; needs `rulite-mcp`), `ade_complexity` (fails when an edit makes a function over-complex; test code and small steps in old debt are warnings; says which changed files it could not measure) and `ade_mem_check` (runs a compiled program under a hard memory cap, without network or child processes, and checks growth). The agent in the app gets them on connect; the memory check only when the session may write and run commands, and never over the HTTP server. Other coding agents can use them with `AlienHarnessADE --mcp-dev --workspace <folder>`, plus `--read-only` to leave out the memory check. Memory budgets live in `ade-budgets.json` and are read from the last commit. Pass/fail rules: `src/plugins/dev_gate.aln`.
-- **Multi-ADE/IDE Session Import & Live Sync**: Read-only auto-scan across 10 sources with live per-source progress bar, distinct colored SF Symbol source icon badges, secret masking, multi-criteria filters (search, source chips, time range `1h/24h/7d/30d`, status, workspace, pinned), and strict **Last Active ↓** ordering (`Alien Harness`, `Claude Code`, `Antigravity`, `DSH`, `Codex`, `Cursor`, `VS Code`, `OpenCode`, `Zed`, `Pi`).
-- **Memory & Disk**: the two bars in the sidebar footer show RAM and disk use against their limits; click them to choose **Auto**, **Save RAM**, **Save disk** (writes no chat history to disk), or **Custom** limits. Saved in `~/.config/alien-harness-desktop/resources.json`. Try a mode for one run with `--resource-mode auto|saveMemory|saveDisk|custom`; measure with `--bench-memory 200`.
-- **Suggestions**: once a minute the app measures its memory, swap, free disk, prompt cache and large idle local servers (1 GB or more, almost no CPU for 30 minutes since the app opened). The pure-Alien `src/plugins/vitals_advisor.aln` decides what is worth saying; suggestions appear in the same popover and nothing is stopped or changed until you click. The agent in the app can read them with `ade_vitals`, the only tool on its endpoint `/mcp/agent`. History (numbers only, one week) is in `~/.config/alien-harness-desktop/vitals_history.jsonl`; **Save disk** does not write it. Check with `--smoke-vitals`.
-- **Providers & Models (`models.dev` standard)**: Syncs from `https://models.dev/api.json` (`330` upstream providers, curated snapshot of `10` providers / `232` active models in `config/models_registry.json`), with live **"Sync models.dev"** button, dialect & API base overrides, env key status badge, session-only key override, and persistent config at `~/.config/alien-harness-desktop/config.json` (`0600`).
-  - **Default Provider / Model**: **DeepSeek API** (`deepseek` / `deepseek-flash`, `https://api.deepseek.com`, `openai` dialect, `DEEPSEEK_API_KEY`, `1,048,576` ctx, `$0.15/$0.60/M`, cache read `$0.003/M`).
-  - **DSH-Style 3-Column Chat-First AppFrame**: Deterministic `GeometryReader` 3-column layout with draggable split handles — Left **Sessions Sidebar** (source icons, live sync, multi-criteria filters, `Last Active ↓`), spacious Center **Main Chat Stage** (centered thread, collapsible Reasoning, inline Action Cards, `/` & `@` trigger menu, floating Composer Card with Mode/Model/Thinking/Send, plus toggle to **AlienTouch View**), and collapsible Right **Dock Sidebar** (`Files`, `Terminal`, `CodeGraph /graph`, `Goal`, `Team`, `Plugins`).
-  - **Keyboard Shortcuts**: `Cmd+K` Command Palette, `Cmd+B` Toggle Sidebar, `Cmd+J` Toggle Bottom Drawer, `Cmd+Shift+G` Focus CodeGraph.
-  - **Safety**: Fail-closed JSONL RPC parser, single-pass secret masking (`sk-`, `ghp_`, `AIza`, `AKIA`, `Bearer `), and high/critical risk approval modal sheet.
+  - **ACP v1** ([agentclientprotocol.com](https://agentclientprotocol.com/get-started/introduction)): TCP loopback `127.0.0.1:7341` and stdio `--acp` (`initialize`, `session/new`, `session/load`, `session/set_mode`, `session/set_model`, `session/cancel`, `session/prompt`).
+  - **MCP `2025-03-26`**: Streamable HTTP `http://127.0.0.1:7342/mcp` and stdio `--mcp` returning versioned `initialize.instructions` pinned with `policyHash=a882b6c3e5a55e08`, **29 tools** (incl. `ade_get_started`, `ade_integration_kit`, `ade_decider_eval`, `ade_hunk_review`, `ade_checkpoint`, `ade_resolve_rules`, `ade_diag_repair`, `ade_interrupt_control`, `ade_egress_audit`, `ade_vitals`, `ade_codegraph`, `ade_complexity`), and resources (`ade://config/default`, `ade://registry/providers`, `ade://spec/desktop`, `ade://dx/guide`).
+  - **Agentic DX & Installable Skills**: `--export-ade-config <ade|all>` (7 ADEs: Antigravity, Claude Code, Cursor, Windsurf, Zed, Codex, Gemini CLI) and `--install-ade-skills [dir]` (bundles `skills/alien-harness-ade/SKILL.md` and `skills/alien-harness-devtools/SKILL.md`, traversal/symlink hardened).
+  - **Safety & Transparency**: H1 `dual_tier_decider`, H2 `interrupt_guard` (blocks UI/ACP/MCP dispatch when halted), H3 `egress_manifest` + [`docs/what-leaves-your-computer.md`](docs/what-leaves-your-computer.md) (full disclosure of host `URLSession`, `Process()`, and loopback listeners), H4 `scripts/bench_raw.py`.
+- **Swift 6 Test Suite**: `make swift-test` runs **50 deterministic XCTests** (`AlienHarnessADETests`, `202` assertions) covering masking, protocol routing, session import, transcript offload/policy, governance, and DevTools.
+- **Headless CI Batch Runner**: `--run-batch <spec.json>` executes allowlisted local actions with strict workspace root containment and structured JSON output (`ok`, `results[]`, `wallMs`, `peakRssMiB`).
+- **Developer Tools for Agents**: `ade_codegraph`, `ade_complexity`, and `ade_mem_check` (via `--mcp-dev --workspace <folder>`), governed by `src/plugins/dev_gate.aln` and `ade-budgets.json`.
+- **Multi-ADE/IDE Session Import & Live Sync**: Fast read-only auto-scan across 10 sources with distinct source icon badges, secret masking, multi-criteria filters, and strict **Last Active ↓** ordering.
+- **Providers & Models (`models.dev` standard)**: Default **DeepSeek API** (`deepseek` / `deepseek-flash`, `DEEPSEEK_API_KEY`, saved locally at `~/.config/alien-harness-desktop/secrets.json` with `0600`).
 
 ## Quickstart
 
@@ -92,24 +126,20 @@ make agul-emit sync-models
 # 2. Format, typecheck (--caps none), run -O2 & GC-64K tests, and mutation tests
 make fmt-check check test pit
 
-# 3. Emit AlienTouch bytecode + Swift 6 codegen
-make touch-emit
+# 3. Run Swift 6 unit tests (50 XCTests)
+make swift-test
 
-# 4. Build Pure-Alien CLI controller and run live RPC smoke & microbenchmark
-make e2e bench
+# 4. Emit AlienTouch bytecode + build stripped macOS app & verify 6/6 gates
+make touch-emit e2e swift-build macos-app verify
 
-# 5. Build native macOS Swift 6 / SwiftUI app, verify live RPC & window visibility
-make swift-build macos-app
+# 5. Reproducible raw benchmarks & H1 safety evaluation
+python3 scripts/bench_raw.py --runs 3
+python3 scripts/eval_h1_safety.py --runs 3          # offline kernel (not_a_real_model_run: true)
+python3 scripts/eval_h1_safety.py --live-model      # live DeepSeek API comparison
 
-# 6. Run full clean-room, hygiene, IR, typecheck, PIT, and RSS verification gate
-make verify
-
-# 7. Launch the packaged macOS ADE app (or run the executable directly)
+# 6. Install ADE skills & launch
+build/AlienHarnessADE.app/Contents/MacOS/AlienHarnessADE --install-ade-skills ~/.gemini/config/skills
 open build/AlienHarnessADE.app
-# Or with explicit flags:
-macos/AlienHarnessADE/.build/release/AlienHarnessADE \
-  --harness /path/to/alien-harness \
-  --workspace /path/to/your/repo
 ```
 
 ## License
