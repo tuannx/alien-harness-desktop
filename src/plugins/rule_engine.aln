@@ -147,7 +147,7 @@
   ;; glob-scoped rules outrank alwaysApply rules at the same depth and source.
   (def rule-priority-score ((r RuleSpec)) -> i64
     (let* ((src (rulespec-source r))
-           (mem-bonus (if (eq src 'windsurf-memory) 0 10000))
+           (mem-bonus (if (eq src 'windsurf-memory) 0 200000))
            (raw-d (rulespec-dir-depth r))
            (depth (cond ((fx< raw-d 0) 0) ((fx> raw-d 1000) 1000) (t raw-d)))
            (scope-bonus (if (rulespec-always-apply r) 0 5)))

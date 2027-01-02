@@ -74,6 +74,7 @@
 ;; Test precedence ordering across Windsurf rule/memory, Codex depth, Cursor scoped vs alwaysApply.
 (def- test-precedence () -> bool !io
   (let* ((mem (re/make-rulespec "m1" 'windsurf-memory "" t 5 "deep memory"))
+         (deep-mem (re/make-rulespec "md" 'windsurf-memory "src/*.aln" nil 1000 "max depth memory"))
          (ws-rule (re/make-rulespec "w1" 'windsurf-rule "" t 0 "root rule"))
          (codex-0 (re/make-rulespec "c0" 'codex-agents "" t 0 "root agents"))
          (codex-2 (re/make-rulespec "c2" 'codex-agents "" t 2 "nested agents"))
@@ -96,9 +97,11 @@
          (assert-int (re/rule-source-rank 'codex-agents) 20 "codex rank")
          (assert-int (re/rule-source-rank 'builtin) 10 "builtin rank")
          (assert-int (re/rule-source-rank 'windsurf-memory) 0 "memory rank")
-         (assert-int (re/rule-priority-score neg-depth) 10010 "neg depth clamped")
-         (assert-int (re/rule-priority-score huge-depth) 110010 "huge depth clamped")
+         (assert-int (re/rule-priority-score neg-depth) 200010 "neg depth clamped")
+         (assert-int (re/rule-priority-score huge-depth) 300010 "huge depth clamped")
          (assert-true (re/rule-outranks-p ws-rule mem) "windsurf rule beats deep memory")
+         (assert-true (re/rule-outranks-p ws-rule deep-mem) "root rule beats max-depth scoped memory")
+         (assert-true (not (re/rule-outranks-p deep-mem ws-rule)) "max-depth memory loses to root rule")
          (assert-true (not (re/rule-outranks-p mem ws-rule)) "memory loses to rule")
          (assert-true (re/rule-outranks-p codex-2 codex-0) "deeper AGENTS.md wins")
          (assert-true (re/rule-outranks-p cursor-scoped cursor-always) "scoped beats alwaysApply")
