@@ -50,6 +50,7 @@ PLUGINS = [
     "agentic_dx",
     "hunk_diff",
     "checkpoint_store",
+    "dual_tier_decider",
 ]
 
 AGUL_MODS = [
@@ -262,12 +263,48 @@ def check_runtime_and_budgets() -> None:
 def check_pit_summary() -> None:
     print("[gate] 5/5 mutation test summary check (alien-pit >= 9000 bps)")
     pit_dir = ROOT / "build/pit"
-    missing = [p for p in PLUGINS if not (pit_dir / f"{p}.status").exists()]
-    if missing:
-        print(f"[INFO] pit summary markers not yet recorded for: {', '.join(missing)}")
-        print(f"[INFO] run `make pit` to verify >= 9000 bps on all {len(PLUGINS)} pure leaf plugins")
-    else:
-        print(f"[PASS] all {len(PLUGINS)} pure leaf plugins passed alien-pit >= 9000 bps")
+    min_bps = int(os.environ.get("PIT_MIN_SCORE", "9000"))
+    bad: list[str] = []
+    for p in PLUGINS:
+        status_path = pit_dir / f"{p}.status"
+        if not status_path.exists():
+            bad.append(f"{p}: missing .status marker")
+            continue
+        status = status_path.read_text(encoding="utf-8").strip()
+        if status != "PASS":
+            bad.append(f"{p}: status={status!r} != 'PASS'")
+            continue
+        json_path = pit_dir / f"{p}.json"
+        if not json_path.exists():
+            bad.append(f"{p}: missing .json report")
+            continue
+        try:
+            report = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            bad.append(f"{p}: invalid .json ({exc})")
+            continue
+        if not isinstance(report, dict):
+            bad.append(f"{p}: .json root is not an object")
+            continue
+        score = report.get("score_bps")
+        unviable = report.get("unviable")
+        if not isinstance(score, int) or isinstance(score, bool):
+            bad.append(f"{p}: missing or non-int score_bps={score!r}")
+            continue
+        if not isinstance(unviable, int) or isinstance(unviable, bool):
+            bad.append(f"{p}: missing or non-int unviable={unviable!r}")
+            continue
+        if score < min_bps:
+            bad.append(f"{p}: score_bps={score} < {min_bps}")
+        if unviable != 0:
+            bad.append(f"{p}: unviable={unviable} != 0")
+    if bad:
+        fail(
+            "pit gate failed:\n  - "
+            + "\n  - ".join(bad)
+            + "\n  run `make pit` to generate valid build/pit/<plugin>.status and .json markers"
+        )
+    print(f"[PASS] all {len(PLUGINS)} pure leaf plugins passed alien-pit >= {min_bps} bps (0 unviable)")
 
 
 def check_egress_manifest(root: Path = ROOT) -> None:

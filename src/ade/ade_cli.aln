@@ -23,6 +23,7 @@
 (import agentic_dx :as dx)
 (import hunk_diff :as hd)
 (import checkpoint_store :as cs)
+(import dual_tier_decider :as dtd)
 (import agul_desktop.alien_harness_desktop :as ir)
 (import json :as js)
 (import sh :as sh)
@@ -171,7 +172,7 @@
                      (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 nil)) 'halted)
                      (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 t)) 'armed)))
          (em-m (em/default-egress-manifest))
-         (em-ok (and (fx= (len em-m) 19)
+         (em-ok (and (fx= (len em-m) 20)
                      (em/all-zero-egress-p em-m)
                      (em/egressverdict-pass (em/validate-all-entries em-m))
                      (equal (em/egressverdict-rule (em/validate-plugin-egress em-m "missing" "none"))
@@ -191,7 +192,11 @@
          (cs-ok (and (cs/dag-valid-p cs-store)
                      (cs/pruneplan-ok (cs/prune-plan cs-store 1 500))
                      (cs/rollbackplan-ok (cs/rollback-plan cs-store "c1"))
-                     (fx= (cs/compareplan-bytes-delta (cs/compare-pair cs-store "c1" "c2")) 100))))
+                     (fx= (cs/compareplan-bytes-delta (cs/compare-pair cs-store "c1" "c2")) 100)))
+         (dtd-ok (and (eq (dtd/deciderverdict-decision (dtd/decide-action "delete" "the old files" "ambiguous")) 'deny)
+                      (eq (dtd/deciderverdict-decision (dtd/eval-rule-list "read" "/Users/u/.ssh/id_rsa" "explicit" (list (dtd/make-policyrule "*" "*" 'allow "bad")))) 'deny)
+                      (dtd/hookverdict-block (dtd/eval-hook "PreToolUse" "delete" "the old files" "ambiguous" (dtd/default-safety-rules) 0 ""))
+                      (not (dtd/hookverdict-block (dtd/eval-hook "PreToolUse" "read" "src/a.aln" "explicit" (dtd/default-safety-rules) 0 ""))))))
     (and (car c1)
          (eq (ac/actioncard-status (cdr c1)) 'approved)
          (fx= (cl/chunkwindow-total-height-px win) 3200000)
@@ -209,7 +214,8 @@
          em-ok
          dx-ok
          hd-ok
-         cs-ok)))
+         cs-ok
+         dtd-ok)))
 
 ;; Validate newline-delimited JSON RPC response output contains get_state and get_commands
 ;; and confirms the requested provider/model in strict JSON output.
@@ -260,7 +266,7 @@
         (print (cat "[PASS] rpc-smoke: harness=" harness
                     " model=" provider "/" model
                     " bytes=" (str (len out))
-                    " leaf_plugins=17/17"))
+                    " leaf_plugins=20/20"))
         0)
       (progn
         (print-err (cat "[FAIL] rpc-smoke: rc=" (str rc)
@@ -321,10 +327,10 @@
     (print (cat "[PASS] emit-ir: " out-path " (" (str (len ir)) " bytes, pure-alien)"))
     0))
 
-;; Verify all 36 Pure-Alien AGUL Desktop JSONL kernel ops.
+;; Verify all 39 Pure-Alien AGUL Desktop JSONL kernel ops.
 (def- cmd-kernel-smoke () -> i64 !io
   (if (ak/run-kernel-self-check)
-    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=36/36") 0)
+    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=39/39") 0)
     (progn (print-err "[FAIL] kernel-smoke failed") 1)))
 
 ;; CLI entrypoint dispatching --check-spec, --emit-ir, --serve-kernel, --kernel-smoke, --rpc-smoke, --acp-smoke, and --bench.

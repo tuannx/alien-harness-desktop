@@ -1778,6 +1778,8 @@ enum AlienHarnessADEntry {
     let mcpIgResetNo = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"reset\",\"confirmedSafe\":false}}}")
     let mcpIgResetYes = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"reset\",\"confirmedSafe\":true}}}")
     let mcpEgress = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_egress_audit\",\"arguments\":{}}}")
+    let mcpDeciderDeny = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_decider_eval\",\"arguments\":{\"action\":\"delete\",\"target\":\"the old files\",\"ambiguity\":\"ambiguous\"}}}")
+    let mcpDeciderHook = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_decider_eval\",\"arguments\":{\"phase\":\"PreToolUse\",\"action\":\"read\",\"target\":\"src/a.aln\",\"ambiguity\":\"explicit\"}}}")
     let mcpSafetyOk = (mcpIgStatus.responses.first?.contains("armed") == true)
       && (mcpIgEsc1.responses.first?.contains("esc-pending") == true)
       && (mcpIgEsc2.responses.first?.contains("halted") == true)
@@ -1794,7 +1796,11 @@ enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":19") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":20") == true)
+      && (mcpDeciderDeny.responses.first?.contains("dtd-ambiguous-delete") == true)
+      && (mcpDeciderDeny.responses.first?.contains("\"isError\":true") == true)
+      && (mcpDeciderHook.responses.first?.contains("PreToolUse") == true)
+      && (mcpDeciderHook.responses.first?.contains("\\\"block\\\":false") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)
@@ -1820,6 +1826,7 @@ enum AlienHarnessADEntry {
       && (mcpToolsText.contains("ade_get_trajectory") == true)
       && (mcpToolsText.contains("ade_interrupt_control") == true)
       && (mcpToolsText.contains("ade_egress_audit") == true)
+      && (mcpToolsText.contains("ade_decider_eval") == true)
       && mcpSafetyOk
       && mcpReadSessionOk
       && mcpGgOk

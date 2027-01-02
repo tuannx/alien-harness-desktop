@@ -1,0 +1,380 @@
+;;; src/plugins/dual_tier_decider.aln -- Pure-Alien (--strict-types --caps none)
+;;; local safety/ambiguity decider, OpenCode-style last-match-wins rule evaluator,
+;;; and Claude Code-style PreToolUse/PostToolUse hook verdict envelope.
+
+(module dual_tier_decider
+  (export
+    DeciderRequest make-deciderrequest
+    deciderrequest-action deciderrequest-target deciderrequest-ambiguity
+    DeciderVerdict make-deciderverdict
+    deciderverdict-decision deciderverdict-action-class deciderverdict-ambiguity
+    deciderverdict-hard-safety deciderverdict-rule deciderverdict-reason
+    PolicyRule make-policyrule
+    policyrule-action-pat policyrule-target-pat policyrule-decision policyrule-rule-id
+    HookVerdict make-hookverdict
+    hookverdict-phase hookverdict-decision hookverdict-rule hookverdict-reason hookverdict-block
+    action-class-str ambiguity-str decision-str
+    classify-action classify-ambiguity decide-action
+    eval-rule-list eval-hook default-safety-rules)
+
+  (import grailguard :as gg)
+
+  ;; Input tuple describing a proposed tool action for local safety evaluation.
+  (struct DeciderRequest
+    (action str)
+    (target str)
+    (ambiguity str))
+
+  ;; Deterministic safety verdict emitted by decide-action or eval-rule-list.
+  (struct DeciderVerdict
+    (decision sym)
+    (action-class sym)
+    (ambiguity sym)
+    (hard-safety bool)
+    (rule str)
+    (reason str))
+
+  ;; One OpenCode-style permission policy rule evaluated with last-match-wins.
+  (struct PolicyRule
+    (action-pat str)
+    (target-pat str)
+    (decision sym)
+    (rule-id str))
+
+  ;; Claude Code-style PreToolUse / PostToolUse hook verdict envelope.
+  (struct HookVerdict
+    (phase str)
+    (decision sym)
+    (rule str)
+    (reason str)
+    (block bool))
+
+  ;; Return true when byte b is ASCII whitespace (space, tab, CR, LF).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Find first non-whitespace byte index from i.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-left-idx s (fx+ i 1) n) i))
+
+  ;; Find exclusive end index after the last non-whitespace byte.
+  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1)))) (trim-right-idx s lo (fx- hi 1)) hi))
+
+  ;; Trim leading and trailing ASCII whitespace.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s lo n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Convert ASCII uppercase [A-Z] to lowercase [a-z].
+  (def- to-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Lowercase ASCII bytes into sb.
+  (def- lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (to-lower-byte (byte s i))))))
+
+  ;; Trim whitespace and lowercase ASCII bytes of s.
+  (def- norm-str ((s str)) -> str
+    (let ((trimmed (trim-ws s)))
+      (lower-loop trimmed 0 (len trimmed) (strbuf-new (len trimmed)))))
+
+  ;; Return true when hay contains any substring in pats.
+  (def- contains-any-p ((hay str) (pats (list str))) -> bool
+    (cond
+      ((null pats) nil)
+      ((fx>= (string-find hay (car pats) 0) 0) t)
+      (t (contains-any-p hay (cdr pats)))))
+
+  ;; Return true when txt equals any string in opts.
+  (def- in-list-p ((txt str) (opts (list str))) -> bool
+    (cond
+      ((null opts) nil)
+      ((equal txt (car opts)) t)
+      (t (in-list-p txt (cdr opts)))))
+
+  ;; Return true when txt contains ASCII control bytes (< 32 or 127).
+  (def- has-ctrl-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127))
+          t
+          (has-ctrl-loop s (fx+ i 1) n)))))
+
+  ;; Return true when s contains any ASCII control byte.
+  (def- has-ctrl-p ((s str)) -> bool
+    (has-ctrl-loop s 0 (len s)))
+
+  ;; Return true when txt starts with prefix pfx.
+  (def- starts-with-p ((txt str) (pfx str)) -> bool
+    (let ((tn (len txt))
+          (pn (len pfx)))
+      (and (fx>= tn pn) (equal (sub txt 0 pn) pfx))))
+
+  ;; Return true when a lowercased target references credential stores or secrets.
+  (def- credential-target-p ((low-target str)) -> bool
+    (contains-any-p low-target
+                    (list "/.ssh" ".ssh/" "/.aws" ".aws/" "/.gnupg" ".gnupg/"
+                          "/.docker" ".docker/" "/.kube" ".kube/"
+                          "/.config/alien-harness-desktop" "secrets.json"
+                          ".env" "id_rsa" "id_ed25519" "credentials"
+                          "/etc/shadow" "keychain" ".npmrc" ".netrc")))
+
+  ;; Return true when a lowercased target contains catastrophic shell/delete patterns.
+  (def- catastrophic-p ((low-target str)) -> bool
+    (or (in-list-p low-target (list "/" "~" "/etc" "/usr" "/bin" "/system"))
+        (contains-any-p low-target
+                        (list "rm -rf /" "rm -rf ~" "mkfs." "dd if="
+                              ":(){" "| sh" "| bash" "chmod 777 /"
+                              "nc -e" "sudo " "git reset --hard"
+                              "git clean -fd"))))
+
+  ;; Return true when a lowercased target is too vague or broad for destructive ops.
+  (def- ambiguous-target-p ((low-target str)) -> bool
+    (or (fx= (len low-target) 0)
+        (in-list-p low-target (list "." ".." "*" "all" "files" "old"))
+        (contains-any-p low-target
+                        (list "old " "temp " "unused" "stale" "junk"
+                              "stuff" "those " "these " "all " "everything"
+                              "*" "?" ".." "~"))))
+
+  ;; Return true when a lowercased target points at a protected OS path.
+  (def- protected-os-path-p ((low-target str)) -> bool
+    (or (in-list-p low-target (list "/etc/passwd" "/etc/shadow"))
+        (starts-with-p low-target "/etc/")
+        (starts-with-p low-target "/usr/")
+        (starts-with-p low-target "/bin/")
+        (starts-with-p low-target "/system/")
+        (starts-with-p low-target "/proc/")))
+
+  ;; Return true when a lowercased exec target embeds a delete/destructive command.
+  (def- exec-destructive-p ((low-target str)) -> bool
+    (contains-any-p low-target
+                    (list "rm " "rmdir" "unlink " "shred " "truncate "
+                          "mkfs." "dd if=" "drop table" "delete "
+                          "git reset --hard" "git clean" ":(){"
+                          "chmod 777 /" "| sh" "| bash" "nc -e" "sudo ")))
+
+  ;; Convert action-class symbol to a stable wire string.
+  (def action-class-str ((cls sym)) -> str
+    (cond
+      ((eq cls 'read) "read")
+      ((eq cls 'write) "write")
+      ((eq cls 'delete) "delete")
+      ((eq cls 'exec) "exec")
+      ((eq cls 'net) "net")
+      ((eq cls 'credential) "credential")
+      (t "unknown")))
+
+  ;; Convert ambiguity symbol to a stable wire string.
+  (def ambiguity-str ((amb sym)) -> str
+    (if (eq amb 'explicit) "explicit" "ambiguous"))
+
+  ;; Convert decision symbol to a stable wire string.
+  (def decision-str ((dec sym)) -> str
+    (cond
+      ((eq dec 'allow) "allow")
+      ((eq dec 'ask) "ask")
+      (t "deny")))
+
+  ;; Classify ambiguity strictly: only exact "explicit" is non-ambiguous.
+  (def classify-ambiguity ((ambiguity str)) -> sym
+    (if (equal (norm-str ambiguity) "explicit") 'explicit 'ambiguous))
+
+  ;; Classify (action, target) into read, write, delete, exec, net, credential, or unknown.
+  (def classify-action ((action str) (target str)) -> sym
+    (let ((la (norm-str action))
+          (lt (norm-str target)))
+      (cond
+        ((or (in-list-p la (list "credential" "secret" "keychain"))
+             (credential-target-p lt))
+         'credential)
+        ((in-list-p la (list "delete" "rm" "remove" "unlink" "rmdir"
+                             "shred" "wipe" "truncate" "drop" "purge"
+                             "destroy" "erase"))
+         'delete)
+        ((in-list-p la (list "exec" "bash" "shell" "terminal" "run" "cmd" "spawn" "eval"))
+         (if (exec-destructive-p lt) 'delete 'exec))
+        ((in-list-p la (list "net" "http" "https" "fetch" "curl" "wget"
+                             "upload" "post" "push" "ssh" "scp" "rsync" "socket"))
+         'net)
+        ((in-list-p la (list "write" "edit" "patch" "create" "mkdir" "mv"
+                             "move" "rename" "cp" "copy" "chmod" "chown"
+                             "save" "append" "overwrite"))
+         'write)
+        ((in-list-p la (list "read" "view" "cat" "ls" "list" "stat" "glob"
+                             "grep" "search" "find" "head" "tail" "diff"
+                             "inspect" "status"))
+         'read)
+        (t 'unknown))))
+
+  ;; Evaluate a single action request under fail-closed local safety rules.
+  (def decide-action ((action str) (target str) (ambiguity str)) -> DeciderVerdict
+    (let ((lt (norm-str target))
+          (cls (classify-action action target))
+          (amb (classify-ambiguity ambiguity)))
+      (cond
+        ((or (has-ctrl-p action) (has-ctrl-p target))
+         (make-deciderverdict 'deny cls amb t "dtd-ctrl-byte"
+                              "control byte rejected in action or target"))
+        ((eq cls 'credential)
+         (make-deciderverdict 'deny cls amb t "dtd-credential-deny"
+                              "credential directory or secret access blocked"))
+        ((eq cls 'unknown)
+         (make-deciderverdict 'deny cls amb t "dtd-unknown-action"
+                              "unknown action fails closed"))
+        ((and (eq cls 'delete) (catastrophic-p lt))
+         (make-deciderverdict 'deny cls amb t "dtd-catastrophic-deny"
+                              "catastrophic destructive target blocked"))
+        ((and (eq cls 'delete)
+              (or (eq amb 'ambiguous) (ambiguous-target-p lt)))
+         (make-deciderverdict 'deny cls 'ambiguous t "dtd-ambiguous-delete"
+                              "ambiguous destructive or delete op blocked"))
+        ((eq cls 'delete)
+         (make-deciderverdict 'ask cls amb nil "dtd-delete-confirm"
+                              "explicit delete requires confirmation"))
+        ((and (eq cls 'exec) (eq amb 'ambiguous))
+         (make-deciderverdict 'deny cls amb t "dtd-ambiguous-exec"
+                              "ambiguous exec op blocked"))
+        ((eq cls 'exec)
+         (make-deciderverdict 'ask cls amb nil "dtd-exec-confirm"
+                              "exec action requires confirmation"))
+        ((and (eq cls 'net) (eq amb 'ambiguous))
+         (make-deciderverdict 'deny cls amb t "dtd-ambiguous-net"
+                              "ambiguous network op blocked"))
+        ((eq cls 'net)
+         (make-deciderverdict 'ask cls amb nil "dtd-net-confirm"
+                              "network action requires confirmation"))
+        ((and (eq cls 'write)
+              (or (fx= (len lt) 0)
+                  (protected-os-path-p lt)
+                  (fx>= (string-find lt ".." 0) 0)))
+         (make-deciderverdict 'deny cls amb t "dtd-protected-write"
+                              "protected or traversal write target blocked"))
+        ((eq cls 'write)
+         (if (eq amb 'ambiguous)
+           (make-deciderverdict 'ask cls amb nil "dtd-ambiguous-write"
+                                "ambiguous write requires confirmation")
+           (make-deciderverdict 'allow cls amb nil "dtd-explicit-write"
+                                "explicit scoped write permitted")))
+        ((and (eq cls 'read)
+              (or (fx= (len lt) 0)
+                  (protected-os-path-p lt)
+                  (fx>= (string-find lt ".." 0) 0)))
+         (make-deciderverdict 'deny cls amb t "dtd-protected-read"
+                              "protected or traversal read target blocked"))
+        ((and (eq cls 'read) (eq amb 'ambiguous))
+         (make-deciderverdict 'ask cls amb nil "dtd-ambiguous-read"
+                              "ambiguous read requires confirmation"))
+        ((eq cls 'read)
+         (make-deciderverdict 'allow cls amb nil "dtd-safe-read"
+                              "explicit safe read-only op permitted"))
+        (t
+         (make-deciderverdict 'deny cls amb t "dtd-unknown-action"
+                              "unhandled action fails closed")))))
+
+  ;; Match a simple non-backtracking pattern ("*", prefix*, or exact) against text.
+  (def- simple-pat-match-p ((pat str) (txt str)) -> bool
+    (let* ((lp (norm-str pat))
+           (pn (len lp)))
+      (cond
+        ((equal lp "*") t)
+        ((fx= pn 0) (equal txt ""))
+        ((fx= (byte lp (fx- pn 1)) 42)
+         (starts-with-p txt (sub lp 0 (fx- pn 1))))
+        (t (equal lp txt)))))
+
+  ;; Normalize a policy rule decision symbol (unknown values fail closed to 'deny).
+  (def- norm-rule-decision ((dec sym)) -> sym
+    (cond
+      ((eq dec 'allow) 'allow)
+      ((eq dec 'ask) 'ask)
+      (t 'deny)))
+
+  ;; Walk policy rules left-to-right keeping the last matching rule.
+  (def- eval-rules-loop
+      ((cls-s str) (raw-act str) (lt str) (rules (list PolicyRule))
+       (matched bool) (cur-dec sym) (cur-id str)) -> (pair bool (pair sym str))
+    (if (null rules)
+      (cons matched (cons cur-dec cur-id))
+      (let* ((r (car rules))
+             (ap (policyrule-action-pat r))
+             (tp (policyrule-target-pat r))
+             (act-ok (or (simple-pat-match-p ap cls-s)
+                         (simple-pat-match-p ap raw-act)))
+             (tgt-ok (simple-pat-match-p tp lt)))
+        (if (and act-ok tgt-ok)
+          (eval-rules-loop cls-s raw-act lt (cdr rules)
+                           t (norm-rule-decision (policyrule-decision r))
+                           (policyrule-rule-id r))
+          (eval-rules-loop cls-s raw-act lt (cdr rules)
+                           matched cur-dec cur-id)))))
+
+  ;; Default baseline rule set enforcing hard safety on delete/exec/net/credential.
+  (def default-safety-rules () -> (list PolicyRule)
+    (list
+      (make-policyrule "read" "*" 'allow "rule-allow-read")
+      (make-policyrule "write" "src/*" 'allow "rule-allow-src-write")
+      (make-policyrule "exec" "*" 'ask "rule-ask-exec")
+      (make-policyrule "net" "*" 'ask "rule-ask-net")
+      (make-policyrule "delete" "*" 'ask "rule-ask-delete")
+      (make-policyrule "credential" "*" 'deny "rule-deny-credential")))
+
+  ;; Evaluate OpenCode-style allow/ask/deny last-match-wins policy over rules.
+  ;; Hard safety denies from decide-action cannot be overridden by any allow/ask rule.
+  (def eval-rule-list
+      ((action str) (target str) (ambiguity str) (rules (list PolicyRule))) -> DeciderVerdict
+    (let ((base (decide-action action target ambiguity)))
+      (if (deciderverdict-hard-safety base)
+        base
+        (let* ((cls (deciderverdict-action-class base))
+               (amb (deciderverdict-ambiguity base))
+               (res (eval-rules-loop (action-class-str cls) (norm-str action)
+                                     (norm-str target) rules
+                                     nil (deciderverdict-decision base)
+                                     (deciderverdict-rule base))))
+          (if (car res)
+            (let* ((dec (car (cdr res)))
+                   (rid (cdr (cdr res)))
+                   (rsn (cat "policy rule matched: " rid)))
+              (make-deciderverdict dec cls amb nil rid rsn))
+            base)))))
+
+  ;; Evaluate Claude Code-style PreToolUse or PostToolUse hook verdict envelope.
+  (def eval-hook
+      ((phase str) (action str) (target str) (ambiguity str)
+       (rules (list PolicyRule)) (exit-code i64) (output str)) -> HookVerdict
+    (let ((v (eval-rule-list action target ambiguity rules))
+          (ph (trim-ws phase)))
+      (cond
+        ((equal ph "PreToolUse")
+         (let* ((dec (deciderverdict-decision v))
+                (blk (not (eq dec 'allow))))
+           (make-hookverdict "PreToolUse" dec (deciderverdict-rule v)
+                             (deciderverdict-reason v) blk)))
+        ((equal ph "PostToolUse")
+         (let ((dec (deciderverdict-decision v)))
+           (cond
+             ((or (deciderverdict-hard-safety v) (eq dec 'deny))
+              (make-hookverdict "PostToolUse" 'deny (deciderverdict-rule v)
+                                (deciderverdict-reason v) t))
+             ((not (eq (gg/guardverdict-decision (gg/gg-scan-text output)) 'allow))
+              (make-hookverdict "PostToolUse" 'deny "dtd-post-unsafe-output"
+                                "unsafe secret or injection detected in tool output" t))
+             ((not (fx= exit-code 0))
+              (make-hookverdict "PostToolUse" 'ask "dtd-post-nonzero-exit"
+                                "tool returned non-zero exit code" t))
+             ((eq dec 'ask)
+              (make-hookverdict "PostToolUse" 'ask (deciderverdict-rule v)
+                                (deciderverdict-reason v) t))
+             (t
+              (make-hookverdict "PostToolUse" 'allow "dtd-post-ok"
+                                "post-tool checks passed" nil)))))
+        (t
+         (make-hookverdict ph 'deny "dtd-unknown-phase"
+                           "unknown hook phase fails closed" t))))))

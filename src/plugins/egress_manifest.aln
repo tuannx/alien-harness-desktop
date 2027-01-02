@@ -47,7 +47,7 @@
   (def- leaf-entry ((plugin-id str) (disclosure str)) -> EgressEntry
     (make-egressentry plugin-id "none" "none" "local-memory" "in-process" disclosure))
 
-  ;; Complete egress manifest covering all 19 pure-Alien leaf plugins in src/plugins/.
+  ;; Complete egress manifest covering all 20 pure-Alien leaf plugins in src/plugins/.
   (def default-egress-manifest () -> (list EgressEntry)
     (list
       (leaf-entry "desktop_ir" "Pure layout, keybind, and RPC event classifier; no I/O.")
@@ -67,8 +67,9 @@
       (leaf-entry "egress_manifest" "Pure capability and egress contract validator; no I/O.")
       (leaf-entry "vitals_advisor" "Pure memory, swap, disk, cache, and idle-server advice rules; no I/O.")
       (leaf-entry "agentic_dx" "Pure SSOT DX instructions, intent routing, ADE templates, and remediation; no I/O.")
-      (leaf-entry "hunk_diff" "Pure unified diff parser, path validator, and selective hunk applier; no I/O.")
-      (leaf-entry "checkpoint_store" "Pure shadow checkpoint DAG, pruning, rollback, and compare planner; no I/O.")))
+      (leaf-entry "hunk_diff" "Pure unified diff parser, strict path validator, and selective hunk applier; no I/O.")
+      (leaf-entry "checkpoint_store" "Pure shadow checkpoint DAG, pruning, rollback, and compare planner; no I/O.")
+      (leaf-entry "dual_tier_decider" "Pure local safety/ambiguity decider, last-match-wins policy, and hook envelope; no I/O.")))
 
   ;; Host/runtime data paths outside pure --caps none leaf plugins.
   (def default-runtime-paths () -> (list EgressEntry)
