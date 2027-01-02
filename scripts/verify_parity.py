@@ -46,6 +46,7 @@ PLUGINS = [
     "dev_gate",
     "interrupt_guard",
     "egress_manifest",
+    "vitals_advisor",
 ]
 
 AGUL_MODS = [

@@ -1,0 +1,122 @@
+;;; tests/pit_vitals_advisor_test.aln -- Mutation-hardened Pure-Alien tests
+;;; for vitals_advisor.aln: every threshold is checked on both sides.
+
+(import vitals_advisor :as va)
+
+;; Assert condition holds, printing failure label otherwise.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Healthy machine with the given app history and limit.
+(def- mk ((app i64) (limit i64) (hist (list i64))) -> va/Vitals
+  (va/make-vitals app limit hist 48000 100 600 0 0 0))
+
+;; Healthy app on a machine with the given swap, disk and token numbers.
+(def- mk-env ((ram i64) (swap i64) (disk i64) (turns i64) (toks i64) (cache i64)) -> va/Vitals
+  (va/make-vitals 80 140 (list 80) ram swap disk turns toks cache))
+
+;; Comma-joined advice ids.
+(def- ids ((xs (list va/Advice)) (acc str)) -> str
+  (if (null xs) acc (ids (cdr xs) (cat acc (va/advice-id (car xs)) ","))))
+
+;; Assert which advice ids a measurement gives.
+(def- want ((v va/Vitals) (sv (list va/ServerVital)) (exp str) (msg str)) -> bool !io
+  (let ((got (ids (va/advise v sv) "")))
+    (assert-true (equal got exp) (cat msg " got=" got))))
+
+;; Assert every field of the first advice.
+(def- want-first ((xs (list va/Advice)) (sev sym) (subj str) (ev str) (act str) (m i64) (msg str))
+    -> bool !io
+  (if (null xs)
+    (assert-true nil (cat msg " empty"))
+    (let ((a (car xs)))
+      (and (assert-true (eq (va/advice-severity a) sev) (cat msg " severity"))
+           (assert-true (equal (va/advice-subject a) subj) (cat msg " subject"))
+           (assert-true (equal (va/advice-evidence a) ev) (cat msg " evidence=" (va/advice-evidence a)))
+           (assert-true (equal (va/advice-action a) act) (cat msg " action"))
+           (assert-true (fx= (va/advice-metric a) m) (cat msg " metric"))))))
+
+;; RAM limit: three samples in a row, strictly above.
+(def- test-limit () -> bool !io
+  (and (want (mk 80 140 (list 80)) nil "" "healthy")
+       (want (mk 80 140 nil) nil "" "no-history")
+       (want (mk 150 140 (list 150 150)) nil "" "two-samples")
+       (want (mk 150 140 (list 141 141 141)) nil "ade-over-limit," "three-over")
+       (want (mk 150 140 (list 140 141 141)) nil "" "first-at-limit")
+       (want (mk 150 140 (list 141 140 141)) nil "" "second-at-limit")
+       (want (mk 140 140 (list 141 141 140)) nil "" "third-at-limit")
+       (want (mk 150 140 (list 1 141 141 141)) nil "ade-over-limit," "old-low")
+       (want (mk 150 140 (list 141 141 141 1)) nil "" "recovered")
+       (want-first (va/advise (mk 150 140 (list 145 146 150)) nil) 'warn "ADE"
+         "Using 150 MB, above the 140 MB limit for 3 checks in a row." "save-memory" 150 "limit")))
+
+;; Growth: 12 samples, at least 40 MB and at least 1.5 times.
+(def- test-growth () -> bool !io
+  (and (want (mk 120 200 (list 80 80 80 80 90 90 90 90 120 120 120 120)) nil "ade-growing," "grow")
+       (want (mk 120 200 (list 80 80 80 90 90 90 90 120 120 120 120)) nil "" "eleven")
+       (want (mk 119 200 (list 80 80 80 80 90 90 90 90 119 119 119 119)) nil "" "below-40")
+       (want (mk 139 200 (list 93 93 93 93 99 99 99 99 139 139 139 139)) nil "" "below-1.5x")
+       (want (mk 150 200 (list 100 100 100 100 1 1 1 1 150 150 150 150)) nil "ade-growing," "at-1.5x")
+       (want (mk 80 200 (list 120 120 120 120 90 90 90 90 80 80 80 80)) nil "" "shrinking")
+       (want (mk 60 200 (list 30 30 30 30 40 40 40 40 60 60 60 60)) nil "" "doubled-but-small")))
+
+;; Growth evidence uses the averages of the outer thirds and the sample count.
+(def- test-growth-text () -> bool !io
+  (want-first (va/advise (mk 140 200 (list 60 70 80 90 1 1 1 1 1 110 120 130 140)) nil)
+    'warn "ADE" "Memory grew from about 75 MB to 125 MB over the last 13 checks."
+    "save-memory" 125 "growth"))
+
+;; Swap, disk and cache thresholds.
+(def- test-env () -> bool !io
+  (and (want (mk-env 48000 24000 600 0 0 0) nil "swap-high," "swap-half")
+       (want (mk-env 48000 23999 600 0 0 0) nil "" "swap-under")
+       (want (mk-env 0 100 600 0 0 0) nil "" "ram-unknown")
+       (want (mk-env 1 1 600 0 0 0) nil "swap-high," "ram-one")
+       (want (mk-env 48000 0 4 0 0 0) nil "disk-low," "disk-4")
+       (want (mk-env 48000 0 5 0 0 0) nil "" "disk-5")
+       (want (mk-env 48000 0 600 5 50000 29) nil "cache-low," "cache-low")
+       (want (mk-env 48000 0 600 4 50000 29) nil "" "cache-turns")
+       (want (mk-env 48000 0 600 5 49999 29) nil "" "cache-tokens")
+       (want (mk-env 48000 0 600 5 50000 30) nil "" "cache-30")
+       (want-first (va/advise (mk-env 48000 35000 600 0 0 0) nil) 'warn "macOS"
+         "35000 MB of memory is in swap on a machine with 48000 MB of RAM." "close-apps" 35000 "swap")
+       (want-first (va/advise (mk-env 48000 0 3 0 0 0) nil) 'warn "Disk"
+         "Only 3 GB is free." "free-disk" 2 "disk")
+       (want-first (va/advise (mk-env 48000 0 600 6 60000 12) nil) 'info "Prompt cache"
+         "Cache hit rate is 12% after 6 turns." "keep-session" 88 "cache")))
+
+;; Idle model servers: size and time thresholds, order, and text.
+(def- test-servers () -> bool !io
+  (let ((ok (mk 80 140 (list 80))))
+    (and (want ok (list (va/make-servervital "a" 7 1024 30)) "idle-server-7," "server-edge")
+         (want ok (list (va/make-servervital "a" 7 1023 30)) "" "server-small")
+         (want ok (list (va/make-servervital "a" 7 1024 29)) "" "server-busy")
+         (want (mk-env 48000 35000 600 0 0 0)
+           (list (va/make-servervital "a" 7 6823 90) (va/make-servervital "b" 8 10 90)
+                 (va/make-servervital "c" 9 4886 31))
+           "idle-server-7,idle-server-9,swap-high," "server-order")
+         (want-first (va/advise ok (list (va/make-servervital "demo" 42 4886 45))) 'warn "demo"
+           "Holds 4886 MB and has done almost nothing for 45 minutes." "quit-server" 4886 "server"))))
+
+;; All rules together keep a fixed order.
+(def- test-order () -> bool !io
+  (want (va/make-vitals 150 120 (list 80 80 80 80 90 90 90 90 150 150 150 150)
+          48000 30000 2 9 90000 5)
+    (list (va/make-servervital "a" 1 2000 60))
+    "idle-server-1,ade-over-limit,ade-growing,swap-high,disk-low,cache-low," "order"))
+
+;; Dismissal: one day, or 25% worse.
+(def- test-visible () -> bool !io
+  (and (assert-true (va/advice-visible-p 0 100 50 100) "never-dismissed")
+       (assert-true (not (va/advice-visible-p 1 100 50 100)) "just-dismissed")
+       (assert-true (not (va/advice-visible-p 1000 100 87399 124)) "day-minus-1")
+       (assert-true (va/advice-visible-p 1000 100 87400 100) "day")
+       (assert-true (va/advice-visible-p 1000 100 1001 125) "worse-25")
+       (assert-true (not (va/advice-visible-p 1000 100 1001 124)) "worse-24")))
+
+;; Entrypoint executing all vitals_advisor assertions.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-limit) (test-growth) (test-growth-text) (test-env) (test-servers)
+           (test-order) (test-visible))
+    (progn (print "[PASS] pit_vitals_advisor_test: all assertions passed") 0)
+    (progn (print "[FAIL] pit_vitals_advisor_test") 1)))

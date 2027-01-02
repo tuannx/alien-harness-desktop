@@ -243,7 +243,7 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     return obj
   }
 
-  private func call(_ payload: [String: Any]) -> [String: Any]? {
+  func call(_ payload: [String: Any]) -> [String: Any]? {
     lock.lock()
     defer { lock.unlock() }
     startLockedIfNeeded()

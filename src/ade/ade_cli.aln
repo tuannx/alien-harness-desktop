@@ -168,7 +168,7 @@
                      (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 nil)) 'halted)
                      (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 t)) 'armed)))
          (em-m (em/default-egress-manifest))
-         (em-ok (and (fx= (len em-m) 15)
+         (em-ok (and (fx= (len em-m) 16)
                      (em/all-zero-egress-p em-m)
                      (em/egressverdict-pass (em/validate-all-entries em-m))
                      (equal (em/egressverdict-rule (em/validate-plugin-egress em-m "missing" "none"))
@@ -299,10 +299,10 @@
     (print (cat "[PASS] emit-ir: " out-path " (" (str (len ir)) " bytes, pure-alien)"))
     0))
 
-;; Verify all 24 Pure-Alien AGUL Desktop JSONL kernel ops.
+;; Verify all 25 Pure-Alien AGUL Desktop JSONL kernel ops.
 (def- cmd-kernel-smoke () -> i64 !io
   (if (ak/run-kernel-self-check)
-    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=24/24") 0)
+    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=25/25") 0)
     (progn (print-err "[FAIL] kernel-smoke failed") 1)))
 
 ;; CLI entrypoint dispatching --check-spec, --emit-ir, --serve-kernel, --kernel-smoke, --rpc-smoke, --acp-smoke, and --bench.

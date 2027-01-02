@@ -52,6 +52,8 @@ public struct ADEDesktopView: View {
   @Bindable var protocols: ProtocolServerManager
   @Bindable var governance: RuntimeGovernanceStore
   @Bindable var automation: AutomationStore
+  let resources: ADEResourceGovernor
+  let advisor: ADEVitalsAdvisor
 
   public init(
     client: HarnessRpcClient,
@@ -60,7 +62,9 @@ public struct ADEDesktopView: View {
     sessionStore: SessionStore,
     protocols: ProtocolServerManager,
     governance: RuntimeGovernanceStore,
-    automation: AutomationStore
+    automation: AutomationStore,
+    resources: ADEResourceGovernor,
+    advisor: ADEVitalsAdvisor
   ) {
     self.client = client
     self.vm = vm
@@ -69,6 +73,8 @@ public struct ADEDesktopView: View {
     self.protocols = protocols
     self.governance = governance
     self.automation = automation
+    self.resources = resources
+    self.advisor = advisor
   }
 
   private let sidebarBg = Color(red: 0.128, green: 0.138, blue: 0.160)
@@ -213,20 +219,24 @@ public struct ADEDesktopView: View {
     sessionStore.selectedSessionId = nil
     vm.activeMainPanel = "conversation"
     vm.showTouchCanvas = false
-    client.messages = []
+    client.replaceMessages([])
     vm.expandedThinkingIds.removeAll()
     vm.expandedToolIds.removeAll()
   }
 
   private func copySessionMarkdown() {
     var parts: [String] = ["# Alien Harness ADE Session", ""]
-    for m in client.messages {
+    let complete = client.forEachMessage { m in
       parts.append("## \(m.role.capitalized)")
       if !m.reasoning.isEmpty {
         parts.append("> Thinking: \(m.reasoning)")
       }
       parts.append(m.content)
       parts.append("")
+    }
+    guard complete else {
+      client.lastError = "Could not read earlier messages from the transcript cache."
+      return
     }
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(parts.joined(separator: "\n"), forType: .string)
@@ -522,6 +532,8 @@ public struct ADEDesktopView: View {
 
         Spacer()
 
+        ADEResourceChip(resources: resources, advisor: advisor)
+
         Button {
           vm.copiedNotice = ""
           vm.showProtocolsSheet = true
@@ -781,7 +793,7 @@ public struct ADEDesktopView: View {
           nextMessages.append(ADEChatMessage(role: m.role, content: m.content, reasoning: m.reasoning))
         }
       }
-      client.messages = nextMessages
+      client.replaceMessages(nextMessages)
     }
     .contextMenu {
       Button(sess.pinned ? "Unpin Session" : "Pin Session") {
@@ -849,6 +861,8 @@ public struct ADEDesktopView: View {
           .lineLimit(1)
 
         Spacer()
+
+        ADEResourceChip(resources: resources, advisor: advisor)
 
         Button {
           vm.showSessionPopover.toggle()
@@ -941,7 +955,9 @@ public struct ADEDesktopView: View {
         AlienHarnessADETouchRootView(store: vm.touchStore)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
-        if client.messages.isEmpty && client.actionCards.isEmpty {
+        if client.isParked {
+          Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if client.messages.isEmpty && client.actionCards.isEmpty {
           ADEEmptyChatHero(
             workspaceName: wsName,
             modelLabel: "\(catalog.currentProvider?.name ?? client.provider) · \(client.modelId)",
@@ -957,6 +973,18 @@ public struct ADEDesktopView: View {
           ScrollViewReader { proxy in
             ScrollView {
               VStack(alignment: .leading, spacing: 22) {
+                if client.hiddenMessageCount > 0 {
+                  Button("Load earlier messages (\(client.hiddenMessageCount))") {
+                    let anchor = client.messages.first?.id
+                    client.loadEarlierMessages()
+                    // Keep the reader where they were instead of jumping to the top.
+                    DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
+                  }
+                  .buttonStyle(.borderless)
+                  .font(.system(size: 12))
+                  .frame(maxWidth: .infinity, alignment: .center)
+                }
+
                 ForEach(Array(client.messages.enumerated()), id: \.element.id) { idx, msg in
                   chatMessageBubble(msg, index: idx)
                 }
@@ -974,7 +1002,8 @@ public struct ADEDesktopView: View {
               .padding(.vertical, 24)
               .frame(maxWidth: .infinity, alignment: .center)
             }
-            .onChange(of: client.messages.count) { _, _ in
+            .onAppear { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: client.messages.last?.id) { _, _ in
               withAnimation(.easeOut(duration: 0.18)) {
                 proxy.scrollTo("chat-bottom", anchor: .bottom)
               }
@@ -1502,7 +1531,7 @@ public struct ADEDesktopView: View {
         detailRow("GrailGuard", governance.policy.grailGuardEnabled ? "active" : "off")
         detailRow("Sandbox", governance.policy.sandboxBackend)
         detailRow("Skills", "\(governance.installedSkills.count) installed")
-        detailRow("Messages", "\(client.messages.count)")
+        detailRow("Messages", "\(client.totalMessageCount)")
         detailRow("Tokens", "in \(client.totalInputTokens) · out \(client.totalOutputTokens) · cache \(client.totalCacheReadTokens)")
         detailRow("Cache Hit", "\(client.cacheHitPct)%")
         detailRow("Cost", String(format: "$%.5f", client.totalCostUsd))
@@ -1608,7 +1637,7 @@ public struct ADEDesktopView: View {
       for j in stride(from: index - 1, through: 0, by: -1) {
         if client.messages[j].role == "user" { return client.messages[j].content }
       }
-      return nil
+      return client.promptBeforeWindow
     }()
 
     return AnyView(
@@ -2609,7 +2638,7 @@ public struct ADEDesktopView: View {
           }
           Text("HTTP: http://127.0.0.1:\(protocols.mcpPort)/mcp").font(.system(.caption, design: .monospaced))
           Text("Stdio: --mcp --workspace <dir>").font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
-          Text("17 tools · 3 resources · \(protocols.mcpRequestCount) reqs")
+          Text("\(DualProtocolRouter.mcpToolsSchema.count) tools · 3 resources · \(protocols.mcpRequestCount) reqs")
             .font(.caption2)
             .foregroundStyle(.secondary)
         }

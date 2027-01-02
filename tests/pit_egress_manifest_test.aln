@@ -22,12 +22,13 @@
        (assert-true (equal (em/egressverdict-reason v) reason)
                     (cat "reason got=" (em/egressverdict-reason v) " want=" reason))))
 
-;; Canonical list of all 15 plugins shipped in src/plugins/.
+;; Canonical list of all 16 plugins shipped in src/plugins/.
 (def- shipped-plugin-ids () -> (list str)
   (list "desktop_ir" "action_cards" "chunked_list" "command_palette"
         "goal_driver" "plugin_registry" "model_registry" "session_sync"
         "protocol_gateway" "grailguard" "automation_scheduler"
-        "trajectory_review" "dev_gate" "interrupt_guard" "egress_manifest"))
+        "trajectory_review" "dev_gate" "interrupt_guard" "egress_manifest"
+        "vitals_advisor"))
 
 ;; Test class predicates exhaustively.
 (def- test-class-preds () -> bool !io
@@ -42,7 +43,7 @@
        (assert-true (not (em/zero-egress-class-p "loopback")) "loopback non-zero")
        (assert-true (not (em/zero-egress-class-p "opt-in-cloud")) "cloud non-zero")))
 
-;; Test default manifest covers all 15 plugins and is 100% zero-egress.
+;; Test default manifest covers all 16 plugins and is 100% zero-egress.
 (def- test-default-manifest () -> bool !io
   (let* ((m (em/default-egress-manifest))
          (rp (em/default-runtime-paths))
@@ -50,8 +51,8 @@
          (v (em/validate-manifest-for-plugins m ids))
          (found-ig (em/lookup-egress-entry m "interrupt_guard"))
          (found-missing (em/lookup-egress-entry m "nonexistent")))
-    (and (assert-int (len m) 15 "15 plugin entries")
-         (assert-int (em/count-zero-egress m) 15 "15 zero-egress entries")
+    (and (assert-int (len m) 16 "16 plugin entries")
+         (assert-int (em/count-zero-egress m) 16 "16 zero-egress entries")
          (assert-true (em/all-zero-egress-p m) "all zero egress")
          (assert-true (not (em/all-zero-egress-p nil)) "empty not all zero")
          (assert-int (len rp) 3 "3 runtime paths")

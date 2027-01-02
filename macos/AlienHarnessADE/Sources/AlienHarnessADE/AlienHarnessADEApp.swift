@@ -7,6 +7,8 @@ import AlienHarnessADECore
 @MainActor
 final class ADEAppDelegate: NSObject, NSApplicationDelegate {
   private var window: NSWindow?
+  private let resources: ADEResourceGovernor
+  private let advisor: ADEVitalsAdvisor
   private let client: HarnessRpcClient
   private let vm: ADEViewModel
   private let catalog: ModelCatalogStore
@@ -17,6 +19,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
   private let harnessPath: String?
   private let verifyWindow: Bool
   private let snapshotPath: String?
+  private let benchTurns: Int?
 
   init(
     client: HarnessRpcClient,
@@ -28,9 +31,14 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
     automation: AutomationStore,
     harnessPath: String?,
     verifyWindow: Bool,
-    snapshotPath: String? = nil
+    snapshotPath: String? = nil,
+    benchTurns: Int? = nil,
+    resources: ADEResourceGovernor,
+    advisor: ADEVitalsAdvisor
   ) {
     self.client = client
+    self.resources = resources
+    self.advisor = advisor
     self.vm = vm
     self.catalog = catalog
     self.sessionStore = sessionStore
@@ -40,6 +48,7 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
     self.harnessPath = harnessPath
     self.verifyWindow = verifyWindow
     self.snapshotPath = snapshotPath
+    self.benchTurns = benchTurns
     super.init()
   }
 
@@ -83,6 +92,37 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
       return
     }
 
+    resources.start(window: win, hiddenDelay: benchTurns == nil ? nil : 0.5)
+
+    if let turns = benchTurns {
+      Task { @MainActor in
+        await ADEMemoryBench.run(client: client, window: win, turns: turns)
+        NSApplication.shared.terminate(nil)
+      }
+      return
+    }
+
+    protocols.startBoth()
+    client.agentMcpUrl = { [weak protocols] in protocols?.agentMcpUrl }
+    advisor.start()
+    Task { @MainActor in
+      // The agent looks for its tools once, at launch, so let our server come up first.
+      for _ in 0..<40 where !protocols.mcpRunning && !protocols.lastError.hasPrefix("MCP") {
+        try? await Task.sleep(for: .milliseconds(25))
+      }
+      connectHarness()
+    }
+
+    let store = self.sessionStore
+    let gov = self.governance
+    Task { @MainActor in
+      await gov.probeAlienK8s()
+      await store.syncAllSources()
+    }
+    automation.startTicker()
+  }
+
+  private func connectHarness() {
     if let h = harnessPath, FileManager.default.isExecutableFile(atPath: h) {
       let cfg = catalog.config
       let keyOv = catalog.resolveApiKey(for: cfg.provider)
@@ -102,15 +142,6 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
         allowWebFetch: governance.policy.allowWebFetch
       )
     }
-
-    let store = self.sessionStore
-    let gov = self.governance
-    Task { @MainActor in
-      await gov.probeAlienK8s()
-      await store.syncAllSources()
-    }
-    protocols.startBoth()
-    automation.startTicker()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -120,7 +151,10 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
   func applicationWillTerminate(_ notification: Notification) {
     automation.stopTicker()
     protocols.stopBoth()
+    resources.stop()
+    advisor.stop()
     client.disconnect()
+    client.discardTranscriptCache()
     client.agulKernel.shutdown()
   }
 
@@ -146,7 +180,9 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
         sessionStore: sessionStore,
         protocols: protocols,
         governance: governance,
-        automation: automation
+        automation: automation,
+        resources: resources,
+        advisor: advisor
       )
     )
     win.setContentSize(NSSize(width: 1280, height: 820))
@@ -408,7 +444,7 @@ private final class LiveControlStateBox: @unchecked Sendable {
       },
       sendLiveChat: { prompt, waitForReply, timeoutSec in
         let startState = runOnMainSync { () -> (Int, Bool) in
-          let count = client.messages.count
+          let count = client.totalMessageCount
           client.sendPrompt(prompt)
           return (count, client.liveLlmEnabled)
         }
@@ -423,7 +459,7 @@ private final class LiveControlStateBox: @unchecked Sendable {
           let st = runOnMainSync { () -> (Int, Bool, String, String, Bool, Double, Int) in
             let last = client.messages.last
             return (
-              client.messages.count,
+              client.totalMessageCount,
               client.busy,
               last?.role ?? "",
               last?.content ?? "",
@@ -448,7 +484,7 @@ private final class LiveControlStateBox: @unchecked Sendable {
       },
       getLiveChat: { limit in
         runOnMainSync {
-          let slice = Array(client.messages.suffix(limit))
+          let slice = client.suffixMessages(limit)
           let rows: [[String: Any]] = slice.map { m in
             var row: [String: Any] = ["role": m.role, "content": ADESecretMasker.mask(m.content)]
             if !m.reasoning.isEmpty { row["reasoning"] = ADESecretMasker.mask(m.reasoning) }
@@ -464,7 +500,7 @@ private final class LiveControlStateBox: @unchecked Sendable {
             "totalCostUsd": client.totalCostUsd,
             "cacheHitPct": client.cacheHitPct,
             "sessionCount": sessionStore.sessions.count,
-            "messageCount": client.messages.count,
+            "messageCount": client.totalMessageCount,
             "messages": rows,
           ]
           guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes]),
@@ -486,7 +522,7 @@ private final class LiveControlStateBox: @unchecked Sendable {
           for m in msgs {
             next.append(ADEChatMessage(role: m.role, content: m.content, reasoning: m.reasoning))
           }
-          client.messages = next
+          client.replaceMessages(next)
           return true
         }
       }
@@ -742,6 +778,19 @@ enum AlienHarnessADEntry {
       exit(box.code)
     }
 
+    if args.contains("--smoke-memory") {
+      exit(MainActor.assumeIsolated { ADEMemorySmoke.run(workspace: workspace) })
+    }
+
+    if args.contains("--smoke-vitals") {
+      Task { @MainActor in
+        exit(await ADEVitalsSmoke.run(
+          harnessPath: explicitHarness ?? defaultHarness, workspace: workspace, snapshotPath: flagValue("--snapshot", in: args)))
+      }
+      NSApplication.shared.setActivationPolicy(.prohibited)
+      NSApplication.shared.run()
+    }
+
     if args.contains("--smoke-import") {
       let sem = DispatchSemaphore(value: 0)
       final class CodeBox: @unchecked Sendable { var code: Int32 = 1 }
@@ -819,10 +868,10 @@ enum AlienHarnessADEntry {
           turnCachePct: 81,
           isStreaming: false
         )
-        client.messages = [
+        client.replaceMessages([
           ADEChatMessage(role: "user", content: "Hãy tóm tắt cấu trúc repo aikit-pele-harness và các cổng verify chính."),
           rich,
-        ]
+        ])
       }
       let vm = ADEViewModel()
       let sessionStore = SessionStore()
@@ -896,6 +945,9 @@ enum AlienHarnessADEntry {
       let govBox = GovernanceStateBox(governance: governance, client: client)
       let schBox = ScheduleStateBox(automation: automation)
       let revBox = ReviewStateBox(client: client)
+      let resources = ADEResourceGovernor(
+        client: client, modeOverride: flagValue("--resource-mode", in: args).flatMap { ADEResourceMode(rawValue: $0) })
+      let advisor = ADEVitalsAdvisor(client: client, resources: resources)
       let router = DualProtocolRouter(
         harnessPath: harness ?? defaultHarness,
         workspacePath: workspace,
@@ -910,7 +962,8 @@ enum AlienHarnessADEntry {
         liveBridge: liveBox.makeBridge(),
         governanceBridge: govBox.makeBridge(),
         scheduleBridge: schBox.makeBridge(),
-        reviewBridge: revBox.makeBridge()
+        reviewBridge: revBox.makeBridge(),
+        vitalsProvider: { n in runOnMainSync { advisor.report(historyCount: n) } }
       )
       let protocols = ProtocolServerManager(router: router)
       let delegate = ADEAppDelegate(
@@ -923,7 +976,10 @@ enum AlienHarnessADEntry {
         automation: automation,
         harnessPath: harness,
         verifyWindow: verifyWin,
-        snapshotPath: snapshotPath
+        snapshotPath: snapshotPath,
+        benchTurns: flagValue("--bench-memory", in: args).flatMap(Int.init),
+        resources: resources,
+        advisor: advisor
       )
       app.delegate = delegate
       withExtendedLifetime(delegate) {
@@ -1045,7 +1101,7 @@ enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":15") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":16") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)
