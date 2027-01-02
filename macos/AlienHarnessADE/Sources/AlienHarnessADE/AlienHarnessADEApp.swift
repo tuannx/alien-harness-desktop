@@ -1217,15 +1217,24 @@ enum AlienHarnessADEntry {
       return finish(ok: false, results: [], error: "empty_actions")
     }
 
+    let defaultWsUrl = URL(fileURLWithPath: defaultWorkspace).resolvingSymlinksInPath().standardizedFileURL
     let rawWs = (spec["workspace"] as? String) ?? defaultWorkspace
     guard !rawWs.utf8.contains(where: { $0 < 32 || $0 == 127 }),
           !rawWs.split(separator: "/").contains("..") else {
       return finish(ok: false, results: [], error: "invalid_workspace")
     }
-    let wsUrl = URL(fileURLWithPath: rawWs).standardizedFileURL
-    let kernel = AgulDesktopKernel(workspacePath: wsUrl.path)
+    let wsUrl = URL(fileURLWithPath: rawWs).resolvingSymlinksInPath().standardizedFileURL
+    let defaultPath = defaultWsUrl.path
+    let wsPath = wsUrl.path
+    guard wsPath == defaultPath || wsPath.hasPrefix(defaultPath == "/" ? "/" : defaultPath + "/") else {
+      return finish(ok: false, results: [], error: "workspace_outside_root")
+    }
+    let kernel = AgulDesktopKernel(workspacePath: defaultWsUrl.path)
+    guard kernel.isPureAlienActive else {
+      return finish(ok: false, results: [], error: "kernel_offline")
+    }
     var results: [[String: Any]] = []
-    var allOk = kernel.isPureAlienActive
+    var allOk = true
 
     for (idx, act) in actions.enumerated() {
       let id = (act["id"] as? String) ?? "step-\(idx)"
@@ -1371,10 +1380,13 @@ enum AlienHarnessADEntry {
     let hMalformed = kernel.hunkList(diff: "--- a/demo.txt\n+++ b/demo.txt\n@@ bad @@\n-a\n+b\n")
     let hRange = kernel.hunkApply(diff: diff, originalLines: orig, selectedIndices: [9])
     let hMismatch = kernel.hunkApply(diff: diff, originalLines: ["X", "two", "three", "four", "five", "six"], selectedIndices: [0])
+    let hOverflow = kernel.hunkList(diff: "--- a/x.txt\n+++ b/x.txt\n@@ -9999999999999999999999999,1 +1,1 @@\n-a\n+b\n")
+    let hZeroNonZero = kernel.hunkApply(diff: "--- a/x.txt\n+++ b/x.txt\n@@ -0,1 +1,1 @@\n-a\n+b\n", originalLines: ["a"], selectedIndices: [0])
     let hunkKernelOk = hl.valid && hl.count == 2
       && ha.applied && ha.appliedCount == 1 && ha.lines[1] == "TWO" && ha.lines.count == 6
       && !hTrav.valid && !hAbs.valid && !hMalformed.valid
       && !hRange.applied && !hMismatch.applied
+      && !hOverflow.valid && !hZeroNonZero.applied
 
     // 2. Kernel checkpoint_store checks (admit, reject orphan/cap, prune, rollback, compare).
     let s1 = AgulCheckpointRecord(id: "c1", parentId: "", seq: 1, timestamp: 100, label: "init", filesCount: 1, bytesEstimate: 400)
@@ -1392,13 +1404,17 @@ enum AlienHarnessADEntry {
     let ckRbCyc = kernel.ckptRollback(store: cyc, targetId: "a")
     let ckCmp = kernel.ckptCompare(store: [s1, s2, s3], fromId: "c1", toId: "c3")
     let ckCmpMiss = kernel.ckptCompare(store: [s1], fromId: "c1", toId: "missing")
+    let ckCmpCyc = kernel.ckptCompare(store: cyc, fromId: "a", toId: "b")
+    let negBytes = [AgulCheckpointRecord(id: "nb", parentId: "", seq: 1, timestamp: 10, label: "x", filesCount: 1, bytesEstimate: -500)]
+    let ckPruneNeg = kernel.ckptPrune(store: negBytes, maxCount: 5, maxBytes: 1000)
     let ckKernelOk = ckAdd.allowed && !ckOrph.allowed && ckOrph.rule == "ckpt-orphan-parent"
       && !ckCap.allowed && ckCap.rule == "ckpt-count-cap"
       && ckPrune.valid && ckPrune.keepIds == ["c3", "c2"] && ckPrune.dropIds == ["c1"]
       && ckRb.valid && ckRb.restorePath == ["c1"] && ckRb.droppedIds == ["c2", "c3"]
       && !ckRbCyc.valid && ckRbCyc.rule == "ckpt-corrupt-dag"
       && ckCmp.valid && ckCmp.seqDelta == 2 && ckCmp.filesDelta == 3 && ckCmp.bytesDelta == 400
-      && !ckCmpMiss.valid
+      && !ckCmpMiss.valid && !ckCmpCyc.valid && ckCmpCyc.rule == "ckpt-corrupt-dag"
+      && !ckPruneNeg.valid
 
     // 3. MCP tools ade_hunk_review + ade_checkpoint.
     let mcpTools = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").responses.first ?? ""
@@ -1449,16 +1465,26 @@ enum AlienHarnessADEntry {
           ["id": "evil-read", "type": "read_file", "path": "../etc/passwd"],
         ],
       ]
+      let escapeSpec: [String: Any] = [
+        "workspace": "/etc",
+        "actions": [
+          ["id": "escape-read", "type": "read_file", "path": "hosts"],
+        ],
+      ]
       let goodUrl = tmp.appendingPathComponent("good.json")
       let badUrl = tmp.appendingPathComponent("bad.json")
+      let escUrl = tmp.appendingPathComponent("escape.json")
       try JSONSerialization.data(withJSONObject: goodSpec, options: []).write(to: goodUrl)
       try JSONSerialization.data(withJSONObject: badSpec, options: []).write(to: badUrl)
+      try JSONSerialization.data(withJSONObject: escapeSpec, options: []).write(to: escUrl)
       let gRes = runBatchSpec(specPath: goodUrl.path, defaultWorkspace: workspace)
       let bRes = runBatchSpec(specPath: badUrl.path, defaultWorkspace: workspace)
+      let eRes = runBatchSpec(specPath: escUrl.path, defaultWorkspace: workspace)
       batchWallMs = gRes.wallMs
       batchRssMiB = gRes.peakRssMiB
       batchOk = gRes.ok && gRes.json.contains("\"failedCount\":0")
         && !bRes.ok && bRes.json.contains("batch-action-denied") && bRes.json.contains("batch-path-denied")
+        && !eRes.ok && eRes.json.contains("workspace_outside_root") && !eRes.json.contains("Host Database")
     } catch {
       batchOk = false
     }

@@ -125,6 +125,10 @@
          (f-bad-h9 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +\n"))
          (f-bad-h10 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1\n"))
          (f-bad-h11 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -12\n"))
+         (f-overflow (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -9999999999999999999999999,1 +1,1 @@\n-a\n+b\n"))
+         (f-ovf10 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1000000000,1 +1,1 @@\n-a\n+b\n"))
+         (f-zero-old (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -0,1 +1,1 @@\n-a\n+b\n"))
+         (f-zero-new (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +0,1 @@\n-a\n+b\n"))
          (f-bad-cnt1 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,2 +1,1 @@\n-a\n+b\n"))
          (f-bad-cnt2 (hd/list-hunks
                        (cat "--- a/x.txt\n+++ b/x.txt\n"
@@ -155,6 +159,10 @@
          (assert-str (hd/hunkparseresult-error f-bad-h9) "malformed hunk header" "h9")
          (assert-str (hd/hunkparseresult-error f-bad-h10) "malformed hunk header" "h10")
          (assert-str (hd/hunkparseresult-error f-bad-h11) "malformed hunk header" "h11")
+         (assert-str (hd/hunkparseresult-error f-overflow) "malformed hunk header" "overflow")
+         (assert-str (hd/hunkparseresult-error f-ovf10) "malformed hunk header" "10-digit overflow")
+         (assert-str (hd/hunkparseresult-error f-zero-old) "malformed hunk header" "zero old nonzero")
+         (assert-str (hd/hunkparseresult-error f-zero-new) "malformed hunk header" "zero new nonzero")
          (assert-str (hd/hunkparseresult-error f-bad-cnt1) "hunk line count mismatch" "cnt1")
          (assert-str (hd/hunkparseresult-error f-bad-cnt2) "hunk line count mismatch" "cnt2")
          (assert-str (hd/hunkparseresult-error f-bad-line) "malformed hunk line" "bad line"))))

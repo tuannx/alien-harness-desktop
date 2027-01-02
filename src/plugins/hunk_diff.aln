@@ -121,11 +121,17 @@
   (def- digit-byte-p ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
-  ;; Parse consecutive decimal digits starting at i.
+  ;; Parse consecutive decimal digits starting at i (capped at 9 digits to avoid overflow).
   (def- scan-uint-loop ((s str) (i i64) (n i64) (acc i64) (count i64)) -> IntScan
     (if (and (fx< i n) (digit-byte-p (byte s i)))
-      (scan-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) (fx+ count 1))
+      (if (fx>= count 9)
+        (make-intscan nil 0 i)
+        (scan-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) (fx+ count 1)))
       (make-intscan (fx> count 0) acc i)))
+
+  ;; Return true when hunk range start/count is valid (start=0 allowed only when count=0).
+  (def- valid-hunk-range-p ((start i64) (count i64)) -> bool
+    (not (and (fx= start 0) (fx> count 0))))
 
   ;; Parse an optional ",count" suffix after a hunk range start; defaults count to 1.
   (def- scan-opt-count ((s str) (i i64) (n i64)) -> IntScan
@@ -156,7 +162,9 @@
                             nil
                             (let ((p2 (intscan-next-idx c2)))
                               (if (and (fx<= (fx+ p2 3) n)
-                                       (equal (sub line p2 (fx+ p2 3)) " @@"))
+                                       (equal (sub line p2 (fx+ p2 3)) " @@")
+                                       (valid-hunk-range-p (intscan-value s1) (intscan-value c1))
+                                       (valid-hunk-range-p (intscan-value s2) (intscan-value c2)))
                                 (list (make-diffhunk idx (intscan-value s1) (intscan-value c1)
                                                      (intscan-value s2) (intscan-value c2)
                                                      line nil))

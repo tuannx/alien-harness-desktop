@@ -196,17 +196,18 @@
       (let* ((cp (car items))
              (cid (checkpoint-id cp))
              (sz (checkpoint-bytes-estimate cp)))
-        (if (and (fx>= sz 0)
-                 (fx< kept-n max-count)
+        (if (and (fx< kept-n max-count)
                  (fx<= (fx+ kept-b sz) max-bytes))
           (prune-loop (cdr items) max-count max-bytes
                       (cons cid keep) drop (fx+ kept-n 1) (fx+ kept-b sz) drop-b)
           (prune-loop (cdr items) max-count max-bytes
                       keep (cons cid drop) kept-n kept-b (fx+ drop-b sz))))))
 
-  ;; Compute deterministic retention plan bounded by max-count and max-bytes.
+  ;; Compute deterministic newest-first retention plan bounded by max-count and max-bytes.
+  ;; Rejects negative limits, corrupt DAGs, and negative metadata; callers pruning for
+  ;; rollback-plan should preserve ancestor closure.
   (def prune-plan ((store (list Checkpoint)) (max-count i64) (max-bytes i64)) -> PrunePlan
-    (if (or (fx< max-count 0) (fx< max-bytes 0))
+    (if (or (fx< max-count 0) (fx< max-bytes 0) (not (dag-valid-p store)))
       (make-pruneplan nil nil nil 0 0)
       (prune-loop (sort-newest store nil) max-count max-bytes nil nil 0 0 0)))
 
@@ -247,11 +248,13 @@
                   (dropped (collect-newer-ids store (checkpoint-seq target) nil)))
              (make-rollbackplan t "ckpt-rollback-ok" target-id path dropped "rollback ready")))))))
 
-  ;; Compare metadata deltas between two existing checkpoints in store.
+  ;; Compare metadata deltas between two existing checkpoints in a validated DAG.
   (def compare-pair ((store (list Checkpoint)) (from-id str) (to-id str)) -> ComparePlan
     (cond
       ((or (not (valid-checkpoint-id-p from-id)) (not (valid-checkpoint-id-p to-id)))
        (make-compareplan nil "ckpt-invalid-id" from-id to-id 0 0 0 "invalid checkpoint id"))
+      ((not (dag-valid-p store))
+       (make-compareplan nil "ckpt-corrupt-dag" from-id to-id 0 0 0 "cycle or orphan in dag"))
       (t
        (let ((a (find-checkpoint store from-id))
              (b (find-checkpoint store to-id)))
