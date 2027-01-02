@@ -1,0 +1,152 @@
+;;; src/plugins/vitals_advisor.aln -- Pure-Alien (--strict-types --caps none)
+;;; Turns resource measurements into a short list of suggestions with evidence.
+;;; It only advises: every action is left to the caller and needs a person's approval.
+
+(module vitals_advisor
+  (export
+    Vitals make-vitals vitals-app-mb vitals-limit-mb vitals-history vitals-ram-mb
+    vitals-swap-mb vitals-free-disk-gb vitals-turns vitals-input-tokens vitals-cache-pct
+    ServerVital make-servervital servervital-name servervital-pid servervital-mb
+    servervital-idle-min
+    Advice make-advice advice-id advice-severity advice-subject advice-evidence
+    advice-action advice-metric
+    advise advice-visible-p)
+
+  ;; One measurement of this machine. history holds recent app-mb values, oldest first,
+  ;; and ends with the current one.
+  (struct Vitals
+    (app-mb i64)
+    (limit-mb i64)
+    (history (list i64))
+    (ram-mb i64)
+    (swap-mb i64)
+    (free-disk-gb i64)
+    (turns i64)
+    (input-tokens i64)
+    (cache-pct i64))
+
+  ;; A local server process. idle-min counts minutes with almost no CPU use.
+  (struct ServerVital
+    (name str)
+    (pid i64)
+    (mb i64)
+    (idle-min i64))
+
+  ;; severity is 'warn or 'info. metric is the number a dismissal is compared with.
+  (struct Advice
+    (id str)
+    (severity sym)
+    (subject str)
+    (evidence str)
+    (action str)
+    (metric i64))
+
+  ;; Sum the first k values of xs.
+  (def- sum-first ((xs (list i64)) (k i64) (acc i64)) -> i64
+    (if (or (null xs) (fx<= k 0))
+      acc
+      (sum-first (cdr xs) (fx- k 1) (fx+ acc (car xs)))))
+
+  ;; Drop the first k values of xs.
+  (def- drop-first ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (null xs) (fx<= k 0))
+      xs
+      (drop-first (cdr xs) (fx- k 1))))
+
+  ;; Return true when the last three samples are all above limit.
+  (def- over-three-p ((xs (list i64)) (limit i64)) -> bool
+    (let* ((n (len xs))
+           (tail (drop-first xs (fx- n 3))))
+      (and (fx>= n 3)
+           (fx> (car tail) limit)
+           (fx> (car (cdr tail)) limit)
+           (fx> (car (cdr (cdr tail))) limit))))
+
+  ;; Suggest a smaller mode when the app stays above its RAM limit.
+  (def- check-limit ((v Vitals)) -> (list Advice)
+    (if (over-three-p (vitals-history v) (vitals-limit-mb v))
+      (list (make-advice "ade-over-limit" 'warn "ADE"
+              (cat "Using " (str (vitals-app-mb v)) " MB, above the "
+                   (str (vitals-limit-mb v)) " MB limit for 3 checks in a row.")
+              "save-memory" (vitals-app-mb v)))
+      nil))
+
+  ;; Compare the first and last third of at least 12 samples: steady growth looks like a leak.
+  (def- check-growth ((v Vitals)) -> (list Advice)
+    (let* ((xs (vitals-history v))
+           (n (len xs))
+           (k (fx/ n 3)))
+      (if (fx< n 12)
+        nil
+        (let* ((early (fx/ (sum-first xs k 0) k))
+               (late (fx/ (sum-first (drop-first xs (fx- n k)) k 0) k)))
+          (if (and (fx>= (fx- late early) 40)
+                   (fx>= (fx* late 2) (fx* early 3)))
+            (list (make-advice "ade-growing" 'warn "ADE"
+                    (cat "Memory grew from about " (str early) " MB to " (str late)
+                         " MB over the last " (str n) " checks.")
+                    "save-memory" late))
+            nil)))))
+
+  ;; Swap larger than half of RAM means macOS is short of memory overall.
+  (def- check-swap ((v Vitals)) -> (list Advice)
+    (if (and (fx> (vitals-ram-mb v) 0)
+             (fx>= (fx* (vitals-swap-mb v) 2) (vitals-ram-mb v)))
+      (list (make-advice "swap-high" 'warn "macOS"
+              (cat (str (vitals-swap-mb v)) " MB of memory is in swap on a machine with "
+                   (str (vitals-ram-mb v)) " MB of RAM.")
+              "close-apps" (vitals-swap-mb v)))
+      nil))
+
+  ;; Warn when the disk is nearly full.
+  (def- check-disk ((v Vitals)) -> (list Advice)
+    (if (fx< (vitals-free-disk-gb v) 5)
+      (list (make-advice "disk-low" 'warn "Disk"
+              (cat "Only " (str (vitals-free-disk-gb v)) " GB is free.")
+              "free-disk" (fx- 5 (vitals-free-disk-gb v))))
+      nil))
+
+  ;; Point out weak prompt caching once there is enough traffic to judge it.
+  (def- check-cache ((v Vitals)) -> (list Advice)
+    (if (and (fx>= (vitals-turns v) 5)
+             (fx>= (vitals-input-tokens v) 50000)
+             (fx< (vitals-cache-pct v) 30))
+      (list (make-advice "cache-low" 'info "Prompt cache"
+              (cat "Cache hit rate is " (str (vitals-cache-pct v)) "% after "
+                   (str (vitals-turns v)) " turns.")
+              "keep-session" (fx- 100 (vitals-cache-pct v))))
+      nil))
+
+  ;; A server of 1 GB or more with no work for 30 minutes is worth quitting.
+  (def- check-servers ((xs (list ServerVital)) (acc (list Advice))) -> (list Advice)
+    (if (null xs)
+      (reverse acc)
+      (let ((s (car xs)))
+        (check-servers (cdr xs)
+          (if (and (fx>= (servervital-mb s) 1024)
+                   (fx>= (servervital-idle-min s) 30))
+            (cons (make-advice (cat "idle-server-" (str (servervital-pid s))) 'warn
+                    (servervital-name s)
+                    (cat "Holds " (str (servervital-mb s))
+                         " MB and has done almost nothing for "
+                         (str (servervital-idle-min s)) " minutes.")
+                    "quit-server" (servervital-mb s))
+                  acc)
+            acc)))))
+
+  ;; All suggestions for one measurement: idle servers first (they free the most memory),
+  ;; then this app, then the machine, then cost.
+  (def advise ((v Vitals) (servers (list ServerVital))) -> (list Advice)
+    (append (check-servers servers nil)
+      (append (check-limit v)
+        (append (check-growth v)
+          (append (check-swap v)
+            (append (check-disk v)
+              (check-cache v)))))))
+
+  ;; A dismissed suggestion stays hidden for a day, unless it gets at least 25% worse.
+  ;; dismissed-at 0 means it was never dismissed.
+  (def advice-visible-p ((dismissed-at i64) (dismissed-metric i64) (now-sec i64) (metric i64)) -> bool
+    (or (fx= dismissed-at 0)
+        (fx>= (fx- now-sec dismissed-at) 86400)
+        (fx>= (fx* metric 4) (fx* dismissed-metric 5)))))

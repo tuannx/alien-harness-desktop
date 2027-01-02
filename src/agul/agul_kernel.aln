@@ -14,6 +14,7 @@
   (import dev_gate :as dg)
   (import interrupt_guard :as ig)
   (import egress_manifest :as em)
+  (import vitals_advisor :as va)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -182,6 +183,39 @@
         (t
          (cat "{\"id\":" (js/json-quote-str id)
               ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}")))))
+
+  ;; Read integers h0, h1, ... h(n-1) in order.
+  (def- (j-history v) ((obj (map str v)) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc
+      (j-history obj (fx- i 1) (cons (j-int obj (cat "h" (str i)) 0) acc))))
+
+  ;; Read servers s0..s(n-1), each as s<i>.name, .pid, .mb and .idleMin.
+  (def- (j-servers v) ((obj (map str v)) (i i64) (acc (list va/ServerVital))) -> (list va/ServerVital)
+    (if (fx< i 0) acc
+      (let ((k (cat "s" (str i))))
+        (j-servers obj (fx- i 1)
+          (cons (va/make-servervital (j-str obj (cat k ".name") "server") (j-int obj (cat k ".pid") 0)
+                  (j-int obj (cat k ".mb") 0) (j-int obj (cat k ".idleMin") 0))
+                acc)))))
+
+  ;; Encode suggestions, leaving out the ones the user dismissed (dAt.<id>, dMetric.<id>).
+  (def- (advice-json v) ((xs (list va/Advice)) (obj (map str v)) (now i64) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((a (car xs))
+             (id (va/advice-id a)))
+        (if (va/advice-visible-p (j-int obj (cat "dAt." id) 0) (j-int obj (cat "dMetric." id) 0)
+              now (va/advice-metric a))
+          (advice-json (cdr xs) obj now nil
+            (strbuf-push-str! sb
+              (cat (if first "" ",")
+                   "{\"id\":" (js/json-quote-str id)
+                   ",\"severity\":" (js/json-quote-str (str (va/advice-severity a)))
+                   ",\"subject\":" (js/json-quote-str (va/advice-subject a))
+                   ",\"evidence\":" (js/json-quote-str (va/advice-evidence a))
+                   ",\"action\":" (js/json-quote-str (va/advice-action a))
+                   ",\"metric\":" (str (va/advice-metric a)) "}")))
+          (advice-json (cdr xs) obj now first sb)))))
 
   ;; Handle the developer gate ops (dev_*), kept apart from dispatch-op.
   (def- (dispatch-dev-op v) ((id str) (op str) (obj (map str v))) -> str
@@ -364,6 +398,23 @@
               ",\"modelEvents\":" (str (tr/trajsummary-model-events sm))
               ",\"toolEvents\":" (str (tr/trajsummary-tool-events sm))
               ",\"totalMs\":" (str (tr/trajsummary-total-ms sm)) "}")))
+      ((equal op "vitals_advise")
+       (let ((v (va/make-vitals
+                  (j-int obj "appMb" 0)
+                  (j-int obj "limitMb" 0)
+                  (j-history obj (fx- (j-int obj "historyCount" 0) 1) nil)
+                  (j-int obj "ramMb" 0)
+                  (j-int obj "swapMb" 0)
+                  (j-int obj "freeDiskGb" 1000)
+                  (j-int obj "turns" 0)
+                  (j-int obj "inputTokens" 0)
+                  (j-int obj "cachePct" 100)))
+             (servers (j-servers obj (fx- (j-int obj "serverCount" 0) 1) nil)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"suggestions\":"
+              (advice-json (va/advise v servers) obj (j-int obj "nowSec" 0) t
+                (strbuf-push-byte! (strbuf-new 256) 91))
+              "}")))
       (t
        (cat "{\"id\":" (js/json-quote-str id)
             ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
@@ -395,7 +446,7 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 24 kernel JSONL ops in-process.
+  ;; Verify all 25 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
           (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
@@ -420,7 +471,8 @@
           (r21 (handle-kernel-line "{\"id\":\"21\",\"op\":\"ig_halt\",\"phase\":\"armed\",\"firstEscMs\":-1,\"haltFrame\":-1,\"frame\":9,\"paneId\":\"diff\",\"reason\":\"manual\"}"))
           (r22 (handle-kernel-line "{\"id\":\"22\",\"op\":\"ig_reset\",\"phase\":\"halted\",\"firstEscMs\":-1,\"haltFrame\":9,\"confirmedSafe\":false}"))
           (r23 (handle-kernel-line "{\"id\":\"23\",\"op\":\"egress_audit\"}"))
-          (r24 (handle-kernel-line "{\"id\":\"24\",\"op\":\"egress_check\",\"pluginId\":\"evil\",\"caps\":\"none\",\"egressClass\":\"opt-in-cloud\",\"destination\":\"api\",\"route\":\"https\",\"disclosure\":\"leak\"}")))
+          (r24 (handle-kernel-line "{\"id\":\"24\",\"op\":\"egress_check\",\"pluginId\":\"evil\",\"caps\":\"none\",\"egressClass\":\"opt-in-cloud\",\"destination\":\"api\",\"route\":\"https\",\"disclosure\":\"leak\"}"))
+          (r25 (handle-kernel-line "{\"id\":\"25\",\"op\":\"vitals_advise\",\"appMb\":150,\"limitMb\":140,\"historyCount\":3,\"h0\":150,\"h1\":150,\"h2\":150,\"serverCount\":2,\"s0.name\":\"a\",\"s0.pid\":7,\"s0.mb\":4000,\"s0.idleMin\":45,\"s1.name\":\"b\",\"s1.pid\":8,\"s1.mb\":4000,\"s1.idleMin\":45,\"dAt.idle-server-7\":1000,\"dMetric.idle-server-7\":4000,\"nowSec\":2000}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
@@ -450,5 +502,8 @@
            (fx>= (string-find r21 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r22 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r23 "\"capsNoneZeroEgressProof\":\"caps-none-zero-egress-verified\"" 0) 0)
-           (fx>= (string-find r23 "\"pluginCount\":15" 0) 0)
-           (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)))))
+           (fx>= (string-find r23 "\"pluginCount\":16" 0) 0)
+           (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)
+           (fx< (string-find r25 "idle-server-7" 0) 0)
+           (fx>= (string-find r25 "[{\"id\":\"idle-server-8\"" 0) 0)
+           (fx>= (string-find r25 ",{\"id\":\"ade-over-limit\"" 0) 0)))))

@@ -84,6 +84,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
   private let governanceBridge: ADEGovernanceBridge?
   private let scheduleBridge: ADEScheduleBridge?
   private let reviewBridge: ADEReviewBridge?
+  private let vitalsProvider: (@Sendable (Int) -> String)?
   public let agulKernel: AgulDesktopKernel
   private let devTools: ADEDevTools
 
@@ -99,7 +100,8 @@ public final class DualProtocolRouter: @unchecked Sendable {
     liveBridge: ADELiveControlBridge? = nil,
     governanceBridge: ADEGovernanceBridge? = nil,
     scheduleBridge: ADEScheduleBridge? = nil,
-    reviewBridge: ADEReviewBridge? = nil
+    reviewBridge: ADEReviewBridge? = nil,
+    vitalsProvider: (@Sendable (Int) -> String)? = nil
   ) {
     self.harnessPath = harnessPath
     self._workspacePath = workspacePath
@@ -113,6 +115,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
     self.governanceBridge = governanceBridge
     self.scheduleBridge = scheduleBridge
     self.reviewBridge = reviewBridge
+    self.vitalsProvider = vitalsProvider
     self.runtimeConfigProvider = runtimeConfigProvider ?? {
       let envVar = defaultProvider == "deepseek" ? "DEEPSEEK_API_KEY" : "\(defaultProvider.uppercased())_API_KEY"
       return ADEProtocolRuntimeConfig(
@@ -312,7 +315,12 @@ public final class DualProtocolRouter: @unchecked Sendable {
 
   // MARK: - MCP 2025-03-26
 
-  public func handleMcpLine(_ rawLine: String) -> ProtocolHandleOutput {
+  /// What the agent inside the app may use. The other tools can run commands or drive the chat,
+  /// which would let a read-only session get around its own limits.
+  public static let agentTools: Set<String> = ["ade_vitals"]
+
+  /// `only` limits the caller to these tools and hides the resources.
+  public func handleMcpLine(_ rawLine: String, only: Set<String>? = nil) -> ProtocolHandleOutput {
     let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return ProtocolHandleOutput(responses: [], summary: "mcp:empty") }
     guard let data = trimmed.data(using: .utf8),
@@ -351,11 +359,14 @@ public final class DualProtocolRouter: @unchecked Sendable {
       return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: [:] as [String: Any])], summary: "mcp:ping")
 
     case "tools/list":
-      return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: ["tools": Self.mcpToolsSchema])], summary: "mcp:tools/list")
+      return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: ["tools": Self.mcpToolsSchema.filter { only?.contains($0["name"] as? String ?? "") ?? true }])], summary: "mcp:tools/list")
 
     case "tools/call":
       guard let toolName = params["name"] as? String else {
         return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Missing tool name")], summary: "mcp:tools/call:invalid")
+      }
+      guard only?.contains(toolName) ?? true else {
+        return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Unknown tool: \(toolName)")], summary: "mcp:tools/call:refused")
       }
       let args = (params["arguments"] as? [String: Any]) ?? [:]
       let (text, isErr) = invokeMcpTool(name: toolName, args: args)
@@ -371,10 +382,10 @@ public final class DualProtocolRouter: @unchecked Sendable {
         ["uri": "ade://registry/providers", "name": "models.dev Provider Registry", "mimeType": "application/json"],
         ["uri": "ade://spec/desktop", "name": "AGUL Desktop Layout Spec", "mimeType": "application/json"],
       ]
-      return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: ["resources": resources])], summary: "mcp:resources/list")
+      return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: ["resources": only == nil ? resources : []])], summary: "mcp:resources/list")
 
     case "resources/read":
-      let uri = (params["uri"] as? String) ?? ""
+      let uri = only == nil ? (params["uri"] as? String) ?? "" : ""
       let text: String
       switch uri {
       case "ade://config/default":
@@ -425,6 +436,9 @@ public final class DualProtocolRouter: @unchecked Sendable {
         ]), true)
       }
       return (runHarnessQuickPrompt(prompt: p), false)
+    case "ade_vitals":
+      guard let vitalsProvider else { return ("Vitals need the running app.", true) }
+      return (vitalsProvider((args["history"] as? Int) ?? 6), false)
     case "ade_list_providers":
       let list = catalogProviders.map { p in
         ["id": p.id, "name": p.name, "dialect": p.dialect, "apiBase": p.apiBase, "envKey": p.envKey, "models": p.models.map(\.id)] as [String: Any]
@@ -1032,6 +1046,14 @@ public final class DualProtocolRouter: @unchecked Sendable {
       ],
     ],
     [
+      "name": "ade_vitals",
+      "description": "Read memory, swap, disk and idle local servers on this machine, with suggestions when something needs attention. Read-only.",
+      "inputSchema": [
+        "type": "object",
+        "properties": ["history": ["type": "integer", "description": "Past records to return, one per 10 minutes (default 6, max 144)"]],
+      ],
+    ],
+    [
       "name": "ade_get_trajectory",
       "description": "Return live 3-lane (Input / Model / Tools) execution trajectory events for developer inspection.",
       "inputSchema": [
@@ -1119,6 +1141,12 @@ public final class ProtocolServerManager {
     eventLog.insert(safe, at: 0)
     if eventLog.count > 80 { eventLog.removeLast() }
   }
+
+  nonisolated static let agentPath = "/mcp/agent"
+
+  /// Address for the agent inside this app, or nil while our own server is not listening
+  /// (the port could then belong to another copy of the app).
+  public var agentMcpUrl: String? { mcpRunning ? "http://127.0.0.1:\(mcpPort)\(Self.agentPath)" : nil }
 
   public func startBoth() {
     startAcp()
@@ -1296,7 +1324,8 @@ public final class ProtocolServerManager {
         httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(b.utf8.count)\r\nConnection: close\r\n\r\n\(b)"
         onEvent("GET /health")
       } else if firstLine.hasPrefix("POST ") {
-        let out = router.handleMcpLine(body)
+        let agent = firstLine.hasPrefix("POST \(ProtocolServerManager.agentPath) ")
+        let out = router.handleMcpLine(body, only: agent ? DualProtocolRouter.agentTools : nil)
         onEvent(out.summary)
         if let first = out.responses.first {
           httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: ade-mcp-v1\r\nContent-Length: \(first.utf8.count)\r\nConnection: close\r\n\r\n\(first)"

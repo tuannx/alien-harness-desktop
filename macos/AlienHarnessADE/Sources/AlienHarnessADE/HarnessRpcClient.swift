@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-public struct ADEToolCallStep: Identifiable, Sendable {
+public struct ADEToolCallStep: Identifiable, Codable, Sendable {
   public let id: String
   public let name: String
   public var argsSummary: String
@@ -17,7 +17,7 @@ public struct ADEToolCallStep: Identifiable, Sendable {
   }
 }
 
-public struct ADEChatMessage: Identifiable, Sendable {
+public struct ADEChatMessage: Identifiable, Codable, Sendable {
   public let id: UUID
   public let role: String
   public var content: String
@@ -117,11 +117,16 @@ public enum ADESecretMasker {
   private static let prefixes = ["sk-", "ghp_", "AIza", "AKIA"]
 
   public static func mask(_ input: String) -> String {
+    guard !input.isEmpty else { return input }
     var out = input
     for pfx in prefixes {
-      out = maskPrefix(out, prefix: pfx, replacement: "[REDACTED]")
+      if out.contains(pfx) {
+        out = maskPrefix(out, prefix: pfx, replacement: "[REDACTED]")
+      }
     }
-    out = maskPrefix(out, prefix: "Bearer ", replacement: "Bearer [REDACTED]")
+    if out.contains("Bearer ") {
+      out = maskPrefix(out, prefix: "Bearer ", replacement: "Bearer [REDACTED]")
+    }
     return out
   }
 
@@ -251,7 +256,14 @@ public final class HarnessRpcClient {
   public var totalCacheReadTokens: Int = 0
   public var cacheHitPct: Int = 0
 
-  public var messages: [ADEChatMessage] = []
+  /// In-memory tail of the transcript. Older messages live in `store`; use `suffixMessages` or
+  /// `forEachMessage` when the whole history matters.
+  public private(set) var messages: [ADEChatMessage] = []
+  /// Number of transcript messages before `messages.first`.
+  public private(set) var hiddenMessageCount: Int = 0
+  public var totalMessageCount: Int { hiddenMessageCount + messages.count }
+  /// True while the window is not visible; the UI drops its message views.
+  public private(set) var isParked: Bool = false
   public var actionCards: [ADEActionCard] = []
   public var plugins: [ADEPluginItem] = [
     ADEPluginItem(id: "files", title: "Workspace Files", slot: "left", core: true, tier: "read", enabled: true, contract: "workspace-files"),
@@ -269,8 +281,12 @@ public final class HarnessRpcClient {
   ]
   public var commands: [ADECommandItem] = []
   public var workspaceFiles: [String] = []
-  public var toolLog: [String] = []
-  public var terminalLines: [String] = ["$ alien-harness --mode rpc --no-session"]
+  public var toolLog: [String] = [] {
+    didSet { if Self.logOverflows(toolLog) { toolLog = Array(toolLog.suffix(Self.logLimit)) } }
+  }
+  public var terminalLines: [String] = ["$ alien-harness --mode rpc --no-session"] {
+    didSet { if Self.logOverflows(terminalLines) { terminalLines = Array(terminalLines.suffix(Self.logLimit)) } }
+  }
   public var lanes: [ADELaneStatus] = [
     ADELaneStatus(id: "lead", role: "Coordinator", state: "ready", model: "gemini-2.5-pro"),
     ADELaneStatus(id: "graph", role: "CodeGraph", state: "idle", model: "local-db.graph"),
@@ -286,6 +302,15 @@ public final class HarnessRpcClient {
   public var reviewAddedLines: Int = 0
   public var reviewRemovedLines: Int = 0
 
+  private static let parkedKeep = 2
+  public static let pageSize = TranscriptStore.pageSize
+  @ObservationIgnored private var hotLimit = 60
+  @ObservationIgnored private var hotKeep = 30
+  private static let logLimit = 500
+  @ObservationIgnored private let store: TranscriptStore
+  /// Last user prompt before the in-memory tail, so Retry still works on a long turn.
+  @ObservationIgnored public private(set) var promptBeforeWindow: String?
+  @ObservationIgnored private var toolEventCounter = 0
   private var process: Process?
   private var stdinHandle: FileHandle?
   private var stdoutHandle: FileHandle?
@@ -309,11 +334,133 @@ public final class HarnessRpcClient {
 
   public init(
     workspacePath: String = FileManager.default.currentDirectoryPath,
-    agulKernel: AgulDesktopKernel? = nil
+    agulKernel: AgulDesktopKernel? = nil,
+    transcriptDirectory: URL? = nil
   ) {
+    self.store = TranscriptStore(directory: transcriptDirectory ?? TranscriptStore.defaultDirectory)
     self.workspacePath = workspacePath
     self.agulKernel = agulKernel ?? AgulDesktopKernel(workspacePath: workspacePath)
     self.reloadWorkspaceFiles()
+  }
+
+  /// Trim in batches so a chatty stream does not copy the array on every line.
+  private static func logOverflows(_ log: [String]) -> Bool { log.count > logLimit + 100 }
+
+  // MARK: - Transcript memory
+
+  private func appendMessage(_ msg: ADEChatMessage) {
+    messages.append(msg)
+    if isParked {
+      // Streaming in the background: keep the finished part on disk.
+      if messages.count > Self.parkedKeep + 8 { offload(keeping: Self.parkedKeep) }
+    } else if messages.count > hotLimit {
+      offload(keeping: hotKeep)
+    }
+  }
+
+  public func replaceMessages(_ next: [ADEChatMessage]) {
+    store.reset()
+    hiddenMessageCount = 0
+    promptBeforeWindow = nil
+    messages = next
+    if isParked {
+      offload(keeping: Self.parkedKeep)
+    } else if next.count > hotLimit {
+      offload(keeping: hotKeep)
+    }
+  }
+
+  /// Bytes of off-screen history: compressed in RAM, on disk, and written since launch.
+  public var transcriptUsage: (memory: Int, disk: Int, written: Int) {
+    (store.memoryBytes, store.diskBytes, store.writtenBytes)
+  }
+
+  public func applyLimits(_ limits: ADEResourceLimits) {
+    let shrinks = limits.hotLimit < hotLimit
+    hotLimit = limits.hotLimit
+    hotKeep = limits.hotKeep
+    store.setLimits(warm: limits.warmBytes, disk: limits.diskMB * 1_048_576)
+    if shrinks && !isParked && messages.count > hotLimit { offload(keeping: hotKeep) }
+  }
+
+  /// Moves compressed history from RAM to disk as far as the disk limit allows.
+  public func flushTranscript() { store.flush() }
+
+  /// Moves all but the last `keep` messages to the store. Only the last message is ever mutated,
+  /// so everything before it is final. If storing fails, messages stay as they are.
+  private func offload(keeping keep: Int) {
+    let drop = messages.count - max(1, keep)
+    guard drop > 0 else { return }
+    let newStart = hiddenMessageCount + drop
+    let firstUnsaved = max(0, store.count - hiddenMessageCount)
+    if firstUnsaved < drop, !store.append(messages[firstUnsaved..<drop]) { return }
+    if let p = messages[..<drop].last(where: { $0.role == "user" }) { promptBeforeWindow = p.content }
+    // A fresh array, so the old storage is released.
+    messages = Array(messages[drop...])
+    hiddenMessageCount = newStart
+  }
+
+  /// Pages older messages back in from disk.
+  public func loadEarlierMessages(count: Int = HarnessRpcClient.pageSize) {
+    let lo = max(0, hiddenMessageCount - count)
+    guard lo < hiddenMessageCount else { return }
+    guard let page = store.read(lo..<hiddenMessageCount) else {
+      lastError = "Could not read earlier messages from the transcript cache."
+      return
+    }
+    messages = page + messages
+    hiddenMessageCount = lo
+    promptBeforeWindow = nil
+    if lo > 0, let before = store.read(max(0, lo - Self.pageSize)..<lo) {
+      promptBeforeWindow = before.last(where: { $0.role == "user" })?.content
+    }
+  }
+
+  /// Last `n` messages, reading from disk when they are not in memory.
+  public func suffixMessages(_ n: Int) -> [ADEChatMessage] {
+    let missing = min(hiddenMessageCount, max(0, n - messages.count))
+    guard missing > 0, let older = store.read((hiddenMessageCount - missing)..<hiddenMessageCount) else {
+      return Array(messages.suffix(max(0, n)))
+    }
+    return older + messages
+  }
+
+  /// Visits the whole transcript in order, one page in memory at a time. False if a page is unreadable.
+  public func forEachMessage(_ body: (ADEChatMessage) -> Void) -> Bool {
+    var i = 0
+    while i < hiddenMessageCount {
+      let end = min(hiddenMessageCount, i + Self.pageSize)
+      guard let page = store.read(i..<end) else { return false }
+      page.forEach(body)
+      i = end
+    }
+    messages.forEach(body)
+    return true
+  }
+
+  /// App is quitting: delete the on-disk transcript.
+  public func discardTranscriptCache() {
+    store.discard()
+    hiddenMessageCount = 0
+  }
+
+  /// Window hidden: keep only the newest messages in memory.
+  public func park() {
+    guard !isParked else { return }
+    isParked = true
+    offload(keeping: Self.parkedKeep)
+  }
+
+  /// Window visible again: load the recent tail back.
+  public func unpark() {
+    guard isParked else { return }
+    if messages.count < hotKeep { loadEarlierMessages(count: hotKeep - messages.count) }
+    isParked = false
+  }
+
+  /// Window visible but unused, or the system is low on memory: drop pages the user scrolled back to.
+  public func trimToRecent() {
+    if !isParked { offload(keeping: hotKeep) }
   }
 
   public func reloadWorkspaceFiles() {
@@ -340,6 +487,9 @@ public final class HarnessRpcClient {
     }
     return ""
   }
+
+  /// Read-only MCP address given to the agent at connect. nil: no extra tools.
+  @ObservationIgnored var agentMcpUrl: (() -> String?)?
 
   public func connect(
     harnessPath: String,
@@ -405,11 +555,15 @@ public final class HarnessRpcClient {
     self.lastApiKeyOverride = resolvedKey.isEmpty ? nil : resolvedKey
     self.liveLlmEnabled = enableLive
 
-    let args = plan.args
+    var args = plan.args
+    if let url = agentMcpUrl?() {
+      // The harness skips a server it cannot reach, so keep that wait short.
+      args += ["--mcp-http", "ade=\(url)", "--mcp-timeout-ms", "3000"]
+    }
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: harnessPath)
-    let dev = ADEDevTools.harnessAttachment(plan: args, workspace: workspacePath)
+    let dev = ADEDevTools.harnessAttachment(plan: plan.args, workspace: workspacePath)
     proc.arguments = args + dev.args
     var env = ProcessInfo.processInfo.environment.merging(dev.env) { _, new in new }
     if enableLive && !effEnv.isEmpty {
@@ -615,7 +769,7 @@ public final class HarnessRpcClient {
       )
     }
     self.terminalLines.append("[workspace] switched -> \(resolved) (mode=\(effMode), live=\(liveLlmEnabled))")
-    self.messages.append(
+    appendMessage(
       ADEChatMessage(
         role: "system",
         content: "Switched workspace to `\(resolved)` (mode: \(effMode), \(liveLlmEnabled ? "Live LLM" : "Local Only"))."
@@ -709,7 +863,7 @@ public final class HarnessRpcClient {
       return
     }
     let masked = agulKernel.maskSecrets(trimmed)
-    messages.append(ADEChatMessage(role: "user", content: masked))
+    appendMessage(ADEChatMessage(role: "user", content: masked))
     turnCount += 1
     appendTrace(lane: "Input", badge: "USER", label: "prompt", detail: String(masked.prefix(120)))
     expectingNewAssistantBubble = true
@@ -729,7 +883,7 @@ public final class HarnessRpcClient {
     case "cmd-compact":
       sendCommand(type: "compact")
     case "goal-usage":
-      messages.append(ADEChatMessage(
+      appendMessage(ADEChatMessage(
         role: "assistant",
         content: "Usage: /goal <objective> — example: /goal Audit cache hit across 10 turns"
       ))
@@ -742,7 +896,7 @@ public final class HarnessRpcClient {
       goal.checksRequired = 4
       goal.status = "running"
       if !connected {
-        messages.append(ADEChatMessage(
+        appendMessage(ADEChatMessage(
           role: "assistant",
           content: "[offline preview] Connect alien-harness --mode rpc to run live /goal turns."
         ))
@@ -753,11 +907,11 @@ public final class HarnessRpcClient {
       if connected {
         sendCommand(type: "prompt", extra: ["message": route.message])
       } else {
-        messages.append(ADEChatMessage(role: "assistant", content: "[offline preview] Connect alien-harness --mode rpc to run \(route.message)."))
+        appendMessage(ADEChatMessage(role: "assistant", content: "[offline preview] Connect alien-harness --mode rpc to run \(route.message)."))
       }
     case "send-live-prompt":
       if !connected {
-        messages.append(ADEChatMessage(role: "assistant", content: "[offline preview] Connect alien-harness --mode rpc to run live prompts."))
+        appendMessage(ADEChatMessage(role: "assistant", content: "[offline preview] Connect alien-harness --mode rpc to run live prompts."))
       } else {
         sendCommand(type: "prompt", extra: ["message": route.message])
       }
@@ -771,9 +925,9 @@ public final class HarnessRpcClient {
         goal.status = "awaiting-key"
       }
       if !connected {
-        messages.append(ADEChatMessage(role: "assistant", content: "[offline preview] Connect alien-harness --mode rpc to run live prompts."))
+        appendMessage(ADEChatMessage(role: "assistant", content: "[offline preview] Connect alien-harness --mode rpc to run live prompts."))
       } else {
-        messages.append(ADEChatMessage(role: "assistant", content: missingApiKeyMessage()))
+        appendMessage(ADEChatMessage(role: "assistant", content: missingApiKeyMessage()))
       }
     }
   }
@@ -903,7 +1057,7 @@ public final class HarnessRpcClient {
           messages[messages.count - 1].isStreaming = true
         } else {
           expectingNewAssistantBubble = false
-          messages.append(ADEChatMessage(role: "assistant", content: masked, modelLabel: "\(provider)/\(modelId)", isStreaming: true))
+          appendMessage(ADEChatMessage(role: "assistant", content: masked, modelLabel: "\(provider)/\(modelId)", isStreaming: true))
         }
       }
     case .chatReasoning:
@@ -915,13 +1069,14 @@ public final class HarnessRpcClient {
           messages[messages.count - 1].isStreaming = true
         } else {
           expectingNewAssistantBubble = false
-          messages.append(ADEChatMessage(role: "assistant", content: "", reasoning: masked, modelLabel: "\(provider)/\(modelId)", isStreaming: true))
+          appendMessage(ADEChatMessage(role: "assistant", content: "", reasoning: masked, modelLabel: "\(provider)/\(modelId)", isStreaming: true))
         }
       }
     case .toolActivity:
       let tn = (obj?["toolName"] as? String) ?? "tool"
       let ev = (obj?["type"] as? String) ?? "tool"
-      let cid = (obj?["toolCallId"] as? String) ?? "\(tn)-\(toolLog.count)"
+      let cid = (obj?["toolCallId"] as? String) ?? "\(tn)-\(toolEventCounter)"
+      toolEventCounter += 1
       toolLog.append("[\(ev)] \(tn)")
       if ev == "tool_execution_start" {
         var argsSummary = ""
@@ -937,7 +1092,7 @@ public final class HarnessRpcClient {
           messages[messages.count - 1].isStreaming = true
         } else {
           expectingNewAssistantBubble = false
-          messages.append(ADEChatMessage(role: "assistant", content: "", toolCalls: [step], modelLabel: "\(provider)/\(modelId)", isStreaming: true))
+          appendMessage(ADEChatMessage(role: "assistant", content: "", toolCalls: [step], modelLabel: "\(provider)/\(modelId)", isStreaming: true))
         }
       } else if ev == "tool_execution_end", let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
         let isErr = (obj?["isError"] as? Bool) ?? false

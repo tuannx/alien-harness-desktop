@@ -390,6 +390,10 @@ public enum SessionScanner {
   /// Load real chat transcript messages (user/assistant/reasoning) for an imported session.
   /// Reads tail-biased up to 1 MiB so even multi-megabyte transcripts load in < 10 ms.
   public static func loadMessages(for session: ImportedSession, maxMessages: Int = 80) -> [ImportedChatMessage] {
+    autoreleasepool { readMessages(for: session, maxMessages: maxMessages) }
+  }
+
+  private static func readMessages(for session: ImportedSession, maxMessages: Int) -> [ImportedChatMessage] {
     let cap = max(1, min(300, maxMessages))
     var targetUrl = URL(fileURLWithPath: session.originPath)
     // Always prefer transcript.jsonl for Antigravity if originPath happened to point at session.json
@@ -438,10 +442,12 @@ public enum SessionScanner {
       let lines = raw.split(separator: "\n", omittingEmptySubsequences: true)
       let startIdx = truncatedHead && lines.count > 1 ? 1 : 0
       for slice in lines[startIdx...] {
-        guard let data = slice.data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let parsed = parseMessageObject(obj, source: session.source) else { continue }
-        out.append(parsed)
+        autoreleasepool {
+          guard let data = slice.data(using: .utf8),
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                let parsed = parseMessageObject(obj, source: session.source) else { return }
+          out.append(parsed)
+        }
       }
     }
 
@@ -459,13 +465,171 @@ public enum SessionScanner {
     (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
   }
 
+  /// Fast zero-allocation parser for standard ISO-8601 timestamps, with Foundation fallback.
   private static func parseIsoDate(_ raw: String?) -> Date? {
-    guard let raw = raw, !raw.isEmpty else { return nil }
+    guard let raw = raw, raw.utf8.count >= 19 else { return nil }
+    if let d = parseIsoFast(raw) { return d }
     let f1 = ISO8601DateFormatter()
     f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     if let d = f1.date(from: raw) { return d }
-    let f2 = ISO8601DateFormatter()
-    return f2.date(from: raw)
+    return ISO8601DateFormatter().date(from: raw)
+  }
+
+  private static func parseIsoFast(_ raw: String) -> Date? {
+    let bytes = Array(raw.utf8)
+    let n = bytes.count
+    guard n >= 20, bytes[4] == 45, bytes[7] == 45, (bytes[10] == 84 || bytes[10] == 32),
+          bytes[13] == 58, bytes[16] == 58 else { return nil }
+    func digits(_ start: Int, _ count: Int) -> Int? {
+      var v = 0
+      for i in start..<(start + count) {
+        let b = bytes[i]
+        guard b >= 48 && b <= 57 else { return nil }
+        v = v * 10 + Int(b - 48)
+      }
+      return v
+    }
+    guard let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2),
+          let hour = digits(11, 2), let minute = digits(14, 2), let second = digits(17, 2),
+          month >= 1, month <= 12, day >= 1, day <= 31,
+          hour >= 0, hour <= 23, minute >= 0, minute <= 59, second >= 0, second <= 60 else {
+      return nil
+    }
+    var i = 19
+    var frac = 0.0
+    if i < n && bytes[i] == 46 {
+      i += 1
+      var scale = 0.1
+      var sawDigit = false
+      while i < n && bytes[i] >= 48 && bytes[i] <= 57 {
+        frac += Double(bytes[i] - 48) * scale
+        scale *= 0.1
+        sawDigit = true
+        i += 1
+      }
+      if !sawDigit { return nil }
+    }
+    var offsetSec = 0
+    if i < n && (bytes[i] == 90 || bytes[i] == 122) {
+      i += 1
+    } else if i + 5 <= n && (bytes[i] == 43 || bytes[i] == 45) {
+      let sign = bytes[i] == 43 ? 1 : -1
+      guard let oh = digits(i + 1, 2) else { return nil }
+      var idx = i + 3
+      if idx < n && bytes[idx] == 58 { idx += 1 }
+      guard idx + 2 <= n, let om = digits(idx, 2), oh <= 23, om <= 59 else { return nil }
+      offsetSec = sign * (oh * 3600 + om * 60)
+      i = idx + 2
+    } else {
+      return nil
+    }
+    guard i == n else { return nil }
+    // Howard Hinnant's days-from-civil algorithm (UTC days since 1970-01-01).
+    let y = year - (month <= 2 ? 1 : 0)
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let mp = month + (month > 2 ? -3 : 9)
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let epoch = Double(days * 86400 + hour * 3600 + minute * 60 + second - offsetSec) + frac
+    return Date(timeIntervalSince1970: epoch)
+  }
+
+  /// Extract a lightweight raw text snippet without masking 8 KiB payloads or allocating UUIDs.
+  private static func extractRawMessageRoleAndText(_ obj: [String: Any]) -> (role: String, text: String)? {
+    if let srcTag = obj["source"] as? String {
+      let up = srcTag.uppercased()
+      if up == "USER" {
+        let text = cleanUserText((obj["content"] as? String) ?? "")
+        return text.isEmpty ? nil : ("user", text)
+      }
+      if up == "MODEL" {
+        let stepType = (obj["type"] as? String)?.uppercased() ?? ""
+        let content = ((obj["content"] as? String) ?? (obj["response"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return nil }
+        if stepType == "GENERIC" && (content.hasPrefix("Created At:") || content.hasPrefix("Command exited with code ") || content.count < 8) {
+          return nil
+        }
+        return ("assistant", content)
+      }
+      return nil
+    }
+    if let topType = (obj["type"] as? String)?.lowercased(),
+       (topType == "user" || topType == "assistant"),
+       let msg = obj["message"] as? [String: Any] {
+      let role = ((msg["role"] as? String)?.lowercased() == "user") ? "user" : "assistant"
+      let extracted = extractTextFromContent(msg["content"]).text
+      let text = (role == "user" ? cleanUserText(extracted) : extracted).trimmingCharacters(in: .whitespacesAndNewlines)
+      return text.isEmpty ? nil : (role, text)
+    }
+    let msgDict = (obj["message"] as? [String: Any]) ?? obj
+    if let roleRaw = (msgDict["role"] as? String)?.lowercased(),
+       ["user", "assistant", "system"].contains(roleRaw) {
+      let extracted = extractTextFromContent(msgDict["content"]).text
+      let text = (roleRaw == "user" ? cleanUserText(extracted) : extracted).trimmingCharacters(in: .whitespacesAndNewlines)
+      return text.isEmpty ? nil : (roleRaw, text)
+    }
+    return nil
+  }
+
+  /// Fast check whether a JSONL/JSON session file contains at least one chat message (bounded 64 KiB read).
+  private static func hasAnyChatMessage(url: URL, source: SessionSourceKind) -> Bool {
+    autoreleasepool {
+      let head = readBoundedString(url: url, limit: maxBytes)
+      guard !head.isEmpty else { return false }
+      if url.pathExtension.lowercased() == "json" {
+        guard let data = head.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        if let msgs = obj["messages"] as? [[String: Any]] {
+          return msgs.contains { extractRawMessageRoleAndText($0) != nil }
+        }
+        if let reqs = obj["requests"] as? [[String: Any]] {
+          return !reqs.isEmpty
+        }
+        return extractRawMessageRoleAndText(obj) != nil
+      }
+      for slice in head.split(separator: "\n", omittingEmptySubsequences: true) {
+        if let data = slice.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           extractRawMessageRoleAndText(obj) != nil {
+          return true
+        }
+      }
+      return false
+    }
+  }
+
+  /// Scan for the first user title (falling back to first assistant line) without parsing a 1 MiB transcript.
+  private static func extractFirstTitle(from url: URL, headText: String, fallback: String) -> String {
+    autoreleasepool {
+      var assistantFallback: String? = nil
+      func scanText(_ text: String, skipFirst: Bool) -> String? {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        let start = skipFirst && lines.count > 1 ? 1 : 0
+        for slice in lines[start...] {
+          guard slice.contains("\"USER\"") || slice.contains("\"user\"") || (assistantFallback == nil && (slice.contains("\"MODEL\"") || slice.contains("\"assistant\""))) else {
+            continue
+          }
+          guard let data = slice.data(using: .utf8),
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                let item = extractRawMessageRoleAndText(obj) else { continue }
+          if item.role == "user" {
+            return titleFromText(item.text, fallback: fallback)
+          } else if item.role == "assistant" && assistantFallback == nil {
+            assistantFallback = titleFromText(item.text, fallback: fallback)
+          }
+        }
+        return nil
+      }
+      if let found = scanText(headText, skipFirst: false) { return found }
+      let size = fileSize(url)
+      if size > maxBytes {
+        let (tail, truncated) = readTailBoundedString(url: url, limit: 262_144)
+        if let found = scanText(tail, skipFirst: truncated) { return found }
+      }
+      return assistantFallback ?? fallback
+    }
   }
 
   private static func decodeWorkspaceName(_ folderName: String) -> String {
@@ -487,6 +651,13 @@ public enum SessionScanner {
   }
 
   private static func extractJsonMetadata(from text: String, fallbackTitle: String, fallbackWorkspace: String) -> (title: String, workspace: String, model: String, status: String?, pinned: Bool, lastActive: Date?, msgCount: Int, preview: String) {
+    // A sync parses hundreds of files in one run-loop turn; free each file's JSON right away.
+    autoreleasepool {
+      parseJsonMetadata(from: text, fallbackTitle: fallbackTitle, fallbackWorkspace: fallbackWorkspace)
+    }
+  }
+
+  private static func parseJsonMetadata(from text: String, fallbackTitle: String, fallbackWorkspace: String) -> (title: String, workspace: String, model: String, status: String?, pinned: Bool, lastActive: Date?, msgCount: Int, preview: String) {
     let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
     var title = fallbackTitle
     var workspace = fallbackWorkspace
@@ -514,28 +685,28 @@ public enum SessionScanner {
 
       // Derive real title & preview from first human user message if no explicit title was found
       if title == fallbackTitle || preview.isEmpty {
-        if let parsed = parseMessageObject(obj, source: .alienHarness) {
-          if parsed.role == "user" && !parsed.content.isEmpty {
+        if let item = extractRawMessageRoleAndText(obj) {
+          if item.role == "user" && !item.text.isEmpty {
             if title == fallbackTitle {
-              title = titleFromText(parsed.content, fallback: fallbackTitle)
+              title = titleFromText(item.text, fallback: fallbackTitle)
             }
             if preview.isEmpty {
-              preview = String(parsed.content.prefix(120))
+              preview = String(ADESecretMasker.mask(item.text).prefix(120))
             }
-          } else if preview.isEmpty && !parsed.content.isEmpty {
-            preview = String(parsed.content.prefix(120))
+          } else if preview.isEmpty && !item.text.isEmpty {
+            preview = String(ADESecretMasker.mask(item.text).prefix(120))
           }
         }
       }
       if let c = obj["content"] as? String, !c.isEmpty, preview.isEmpty {
-        preview = String(cleanUserText(c).prefix(120))
+        preview = String(ADESecretMasker.mask(cleanUserText(c)).prefix(120))
       }
       if let msgs = obj["messages"] as? [[String: Any]] {
         if title == fallbackTitle {
           for m in msgs {
-            if let pm = parseMessageObject(m, source: .alienHarness), pm.role == "user", !pm.content.isEmpty {
-              title = titleFromText(pm.content, fallback: fallbackTitle)
-              if preview.isEmpty { preview = String(pm.content.prefix(120)) }
+            if let item = extractRawMessageRoleAndText(m), item.role == "user", !item.text.isEmpty {
+              title = titleFromText(item.text, fallback: fallbackTitle)
+              if preview.isEmpty { preview = String(ADESecretMasker.mask(item.text).prefix(120)) }
               break
             }
           }
@@ -571,7 +742,7 @@ public enum SessionScanner {
     guard let projDirs = try? fm.contentsOfDirectory(at: rootUrl, includingPropertiesForKeys: [.isDirectoryKey]) else {
       return []
     }
-    var out: [ImportedSession] = []
+    var candidates: [(entry: URL, proj: URL, wsLabel: String, mtime: Date, fsize: Int)] = []
     for proj in projDirs {
       guard (try? proj.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
       let wsLabel = decodeWorkspaceName(proj.lastPathComponent)
@@ -579,36 +750,42 @@ public enum SessionScanner {
         continue
       }
       for entry in entries where entry.pathExtension == "jsonl" {
-        let sid = entry.deletingPathExtension().lastPathComponent
-        var title = "Claude session \(sid.prefix(8))"
-        let siblingTitle = proj.appendingPathComponent(sid).appendingPathComponent("custom-title.json")
-        if fm.fileExists(atPath: siblingTitle.path),
-           let data = try? Data(contentsOf: siblingTitle),
-           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let ct = (obj["customTitle"] as? String) ?? (obj["title"] as? String),
-           !ct.isEmpty {
-          title = ct
-        }
-        let head = readBoundedString(url: entry, limit: 65_536)
-        let meta = extractJsonMetadata(from: head, fallbackTitle: title, fallbackWorkspace: wsLabel)
-        let mtime = fileMtime(entry)
-        let fsize = fileSize(entry)
-        let effDate = meta.lastActive ?? mtime
-        let approxMsgs = fsize > 16_384 ? max(meta.msgCount, fsize / 2048) : meta.msgCount
-        out.append(ImportedSession(
-          id: sid,
-          title: meta.title,
-          source: .claudeCode,
-          workspace: meta.workspace,
-          model: meta.model,
-          status: inferStatus(lastActive: effDate, explicit: meta.status),
-          pinned: meta.pinned,
-          lastActive: effDate,
-          messageCount: approxMsgs,
-          originPath: entry.path,
-          preview: meta.preview
-        ))
+        let vals = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        candidates.append((entry, proj, wsLabel, vals?.contentModificationDate ?? .distantPast, vals?.fileSize ?? 0))
       }
+    }
+    candidates.sort { $0.mtime > $1.mtime }
+
+    var out: [ImportedSession] = []
+    out.reserveCapacity(min(candidates.count, maxPerSource))
+    for cand in candidates.prefix(maxPerSource) {
+      let sid = cand.entry.deletingPathExtension().lastPathComponent
+      var title = "Claude session \(sid.prefix(8))"
+      let siblingTitle = cand.proj.appendingPathComponent(sid).appendingPathComponent("custom-title.json")
+      if fm.fileExists(atPath: siblingTitle.path),
+         let data = try? Data(contentsOf: siblingTitle),
+         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+         let ct = (obj["customTitle"] as? String) ?? (obj["title"] as? String),
+         !ct.isEmpty {
+        title = ct
+      }
+      let head = readBoundedString(url: cand.entry, limit: maxBytes)
+      let meta = extractJsonMetadata(from: head, fallbackTitle: title, fallbackWorkspace: cand.wsLabel)
+      let effDate = meta.lastActive ?? cand.mtime
+      let approxMsgs = cand.fsize > 16_384 ? max(meta.msgCount, cand.fsize / 2048) : meta.msgCount
+      out.append(ImportedSession(
+        id: sid,
+        title: meta.title,
+        source: .claudeCode,
+        workspace: meta.workspace,
+        model: meta.model,
+        status: inferStatus(lastActive: effDate, explicit: meta.status),
+        pinned: meta.pinned,
+        lastActive: effDate,
+        messageCount: approxMsgs,
+        originPath: cand.entry.path,
+        preview: meta.preview
+      ))
     }
     return out
   }
@@ -619,13 +796,18 @@ public enum SessionScanner {
     guard let dirs = try? fm.contentsOfDirectory(at: rootUrl, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey]) else {
       return []
     }
-    let sortedDirs = dirs
-      .filter { !$0.lastPathComponent.hasPrefix(".") }
-      .sorted { fileMtime($0) > fileMtime($1) }
-      .prefix(maxPerSource)
+    var dirPairs: [(url: URL, mtime: Date)] = []
+    dirPairs.reserveCapacity(dirs.count)
+    for d in dirs where !d.lastPathComponent.hasPrefix(".") {
+      let m = (try? d.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+      dirPairs.append((d, m))
+    }
+    dirPairs.sort { $0.mtime > $1.mtime }
 
     var out: [ImportedSession] = []
-    for dir in sortedDirs {
+    out.reserveCapacity(min(dirPairs.count, maxPerSource))
+    for pair in dirPairs.prefix(maxPerSource) {
+      let dir = pair.url
       let sid = dir.lastPathComponent
       let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
       let metaFile = dir.appendingPathComponent("session.json")
@@ -634,7 +816,7 @@ public enum SessionScanner {
       guard hasTranscript || hasMeta else { continue }
 
       let target = hasTranscript ? transcript : metaFile
-      let head = readBoundedString(url: target, limit: 65_536)
+      let head = readBoundedString(url: target, limit: maxBytes)
       let meta = extractJsonMetadata(from: head, fallbackTitle: "Antigravity \(sid.prefix(8))", fallbackWorkspace: "antigravity")
       var finalTitle = meta.title
       var finalWs = meta.workspace
@@ -651,19 +833,9 @@ public enum SessionScanner {
         if finalDate == nil { finalDate = sMeta.lastActive }
       }
       if finalTitle.hasPrefix("Antigravity ") && hasTranscript {
-        let tmpSess = ImportedSession(
-          id: sid, title: finalTitle, source: .antigravity, workspace: finalWs,
-          model: meta.model, status: "active", pinned: false, lastActive: Date(),
-          messageCount: 1, originPath: target.path, preview: ""
-        )
-        let sample = loadMessages(for: tmpSess, maxMessages: 12)
-        if let u = sample.first(where: { $0.role == "user" && !$0.content.isEmpty }) {
-          finalTitle = titleFromText(u.content, fallback: finalTitle)
-        } else if let a = sample.first(where: { $0.role == "assistant" && !$0.content.isEmpty }) {
-          finalTitle = titleFromText(a.content, fallback: finalTitle)
-        }
+        finalTitle = extractFirstTitle(from: target, headText: head, fallback: finalTitle)
       }
-      let mtime = max(fileMtime(dir), fileMtime(target))
+      let mtime = max(pair.mtime, fileMtime(target))
       let effDate = finalDate ?? mtime
       let approxMsgs = hasTranscript ? max(meta.msgCount, fileSize(transcript) / 1600) : meta.msgCount
       out.append(ImportedSession(
@@ -699,7 +871,7 @@ public enum SessionScanner {
         let name = URL(fileURLWithPath: item.originPath).lastPathComponent.lowercased()
         if skippedNames.contains(name) { continue }
         // Only keep real session files that carry chat turns or explicit preview/title
-        if !loadMessages(for: item, maxMessages: 2).isEmpty || !item.preview.isEmpty {
+        if !item.preview.isEmpty || hasAnyChatMessage(url: URL(fileURLWithPath: item.originPath), source: .dsh) {
           out.append(item)
         }
       }
@@ -770,17 +942,19 @@ public enum SessionScanner {
     guard let en = fm.enumerator(at: rootUrl, includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
       return []
     }
-    var files: [URL] = []
+    var files: [(url: URL, mtime: Date)] = []
     for case let url as URL in en {
       if files.count >= 200 { break }
       if extensions.contains(url.pathExtension.lowercased()),
-         (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-        files.append(url)
+         let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+         vals.isRegularFile == true {
+        files.append((url, vals.contentModificationDate ?? .distantPast))
       }
     }
-    let sortedFiles = files.sorted { fileMtime($0) > fileMtime($1) }.prefix(maxPerSource)
+    files.sort { $0.mtime > $1.mtime }
     var out: [ImportedSession] = []
-    for file in sortedFiles {
+    for pair in files.prefix(maxPerSource) {
+      let file = pair.url
       let sid = file.deletingPathExtension().lastPathComponent
       let head = readBoundedString(url: file, limit: 8192)
       let meta = extractJsonMetadata(
@@ -788,7 +962,7 @@ public enum SessionScanner {
         fallbackTitle: "\(source.shortBadge) \(sid)",
         fallbackWorkspace: source.rawValue
       )
-      let effDate = meta.lastActive ?? fileMtime(file)
+      let effDate = meta.lastActive ?? pair.mtime
       out.append(ImportedSession(
         id: sid,
         title: meta.title,
