@@ -791,6 +791,39 @@ enum AlienHarnessADEntry {
       NSApplication.shared.run()
     }
 
+    if args.contains("--export-ade-config") {
+      let target = flagValue("--export-ade-config", in: args) ?? "all"
+      let effTarget = target.hasPrefix("--") ? "all" : target
+      let defaults = MainActor.assumeIsolated { ModelCatalogStore.builtinDefaults }
+      let kernel = AgulDesktopKernel(workspacePath: workspace)
+      let router = DualProtocolRouter(
+        harnessPath: explicitHarness ?? defaultHarness,
+        workspacePath: workspace,
+        catalogProviders: defaults,
+        agulKernel: kernel
+      )
+      let res = router.exportAdeConfig(ade: effTarget, workspace: workspace)
+      print(res.text)
+      exit(res.ok ? 0 : 1)
+    }
+
+    if args.contains("--install-ade-skills") {
+      let rawTarget = flagValue("--install-ade-skills", in: args)
+      let defaultDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/alien-harness-desktop/skills").path
+      let targetDir = (rawTarget != nil && !(rawTarget!.hasPrefix("--"))) ? rawTarget! : defaultDir
+      let kernel = AgulDesktopKernel(workspacePath: workspace)
+      let res = installAdeSkills(workspace: workspace, targetDir: targetDir, kernel: kernel)
+      print(res.json)
+      exit(res.ok ? 0 : 1)
+    }
+
+    if args.contains("--smoke-dx") {
+      let harness = explicitHarness ?? defaultHarness
+      let rc = MainActor.assumeIsolated { runSmokeDx(harnessPath: harness, workspace: workspace) }
+      exit(rc)
+    }
+
     if args.contains("--smoke-import") {
       let sem = DispatchSemaphore(value: 0)
       final class CodeBox: @unchecked Sendable { var code: Int32 = 1 }
@@ -988,6 +1021,289 @@ enum AlienHarnessADEntry {
     }
   }
 
+  private static func locateBundledSkillsDir(workspace: String) -> String? {
+    let fm = FileManager.default
+    var candidates: [String] = []
+    if let res = Bundle.main.resourceURL?.appendingPathComponent("skills").path {
+      candidates.append(res)
+    }
+    candidates.append(URL(fileURLWithPath: workspace).appendingPathComponent("skills").path)
+    candidates.append(URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("skills").path)
+    for c in candidates {
+      var isDir: ObjCBool = false
+      if fm.fileExists(atPath: c, isDirectory: &isDir), isDir.boolValue {
+        return c
+      }
+    }
+    return nil
+  }
+
+  private static func isSymlink(atPath path: String) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0 else { return false }
+    return (st.st_mode & S_IFMT) == S_IFLNK
+  }
+
+  private static func isStrictlyWithin(_ child: URL, root: URL) -> Bool {
+    let rp = root.resolvingSymlinksInPath().standardizedFileURL.path
+    let cp = child.resolvingSymlinksInPath().standardizedFileURL.path
+    return cp.hasPrefix(rp == "/" ? "/" : rp + "/")
+  }
+
+  private static func installAdeSkills(workspace: String, targetDir: String, kernel: AgulDesktopKernel) -> (ok: Bool, json: String, installed: [String]) {
+    func enc(_ obj: [String: Any]) -> String {
+      guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
+            let s = String(data: data, encoding: .utf8) else {
+        return "{}"
+      }
+      return s
+    }
+    func failRem(_ code: String, _ detail: String) -> (ok: Bool, json: String, installed: [String]) {
+      let rem = kernel.dxRemediation(code: code, detail: detail)
+      return (false, enc(["ok": false, "code": rem.code, "cause": rem.cause, "next_action": rem.nextAction, "retryable": rem.retryable]), [])
+    }
+    guard !targetDir.isEmpty else {
+      return failRem("invalid_args", "targetDir must not be empty")
+    }
+    guard !targetDir.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
+      return failRem("invalid_args", "targetDir contains control characters")
+    }
+    let rawParts = targetDir.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard !rawParts.contains("..") else {
+      return failRem("invalid_args", "targetDir must not contain '..' path traversal")
+    }
+    guard kernel.dxSecretFree(targetDir) else {
+      return failRem("secret_rejected", "target dir contains secret pattern")
+    }
+    guard !isSymlink(atPath: targetDir) else {
+      return failRem("invalid_args", "targetDir must not be a symlink")
+    }
+    guard let srcDir = locateBundledSkillsDir(workspace: workspace) else {
+      return failRem("invalid_args", "bundled skills directory not found")
+    }
+    let srcRootUrl = URL(fileURLWithPath: srcDir)
+    let dstRootUrl = URL(fileURLWithPath: targetDir)
+    let fm = FileManager.default
+    do {
+      try fm.createDirectory(atPath: targetDir, withIntermediateDirectories: true)
+      let items = try fm.contentsOfDirectory(atPath: srcDir).sorted()
+      var installed: [String] = []
+      for item in items {
+        guard !item.isEmpty, item != ".", item != "..", !item.contains("/"), !item.contains("\\") else {
+          return failRem("invalid_args", "unsafe skill directory name")
+        }
+        let srcSkill = srcRootUrl.appendingPathComponent(item)
+        let srcFile = srcSkill.appendingPathComponent("SKILL.md")
+        guard fm.fileExists(atPath: srcFile.path) else { continue }
+        guard !isSymlink(atPath: srcSkill.path), !isSymlink(atPath: srcFile.path),
+              isStrictlyWithin(srcSkill, root: srcRootUrl), isStrictlyWithin(srcFile, root: srcRootUrl) else {
+          return failRem("invalid_args", "bundled skill source symlink rejected for \(item)")
+        }
+        let body = try String(contentsOf: srcFile, encoding: .utf8)
+        let verdict = kernel.ggVetSkill(skillId: item, sourceUrl: "builtin", body: body, autoInstall: true)
+        guard verdict.decision == "allow" else {
+          return (false, enc(["ok": false, "error": "skill vetting failed for \(item): \(verdict.ruleId)"]), installed)
+        }
+        guard kernel.dxSecretFree(body) else {
+          return (false, enc(["ok": false, "error": "secret pattern detected in skill \(item)"]), installed)
+        }
+        let dstSkill = dstRootUrl.appendingPathComponent(item)
+        let dstFile = dstSkill.appendingPathComponent("SKILL.md")
+        guard !isSymlink(atPath: dstSkill.path), !isSymlink(atPath: dstFile.path),
+              isStrictlyWithin(dstSkill, root: dstRootUrl), isStrictlyWithin(dstFile, root: dstRootUrl) else {
+          return failRem("invalid_args", "destination skill symlink escape rejected for \(item)")
+        }
+        try fm.createDirectory(at: dstSkill, withIntermediateDirectories: true)
+        try body.write(to: dstFile, atomically: true, encoding: .utf8)
+        installed.append(item)
+      }
+      let ok = !installed.isEmpty
+      return (ok, enc([
+        "ok": ok,
+        "sourceDir": srcDir,
+        "targetDir": targetDir,
+        "installed": installed,
+        "count": installed.count,
+      ]), installed)
+    } catch {
+      return (false, enc(["ok": false, "error": error.localizedDescription]), [])
+    }
+  }
+
+  private static func parseJsonObj(_ s: String) -> [String: Any]? {
+    guard let d = s.data(using: .utf8) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+  }
+
+  @MainActor
+  private static func runSmokeDx(harnessPath: String, workspace: String) -> Int32 {
+    let kernel = AgulDesktopKernel(workspacePath: workspace)
+    let router = DualProtocolRouter(
+      harnessPath: harnessPath,
+      workspacePath: workspace,
+      catalogProviders: ModelCatalogStore.builtinDefaults,
+      defaultProvider: "deepseek",
+      defaultModel: "deepseek-flash",
+      agulKernel: kernel
+    )
+
+    // 1. MCP initialize carries instructions sourced from agentic_dx.
+    let initOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+    let initObj = initOut.responses.first.flatMap(parseJsonObj)
+    let initRes = initObj?["result"] as? [String: Any]
+    let instructions = (initRes?["instructions"] as? String) ?? ""
+    let instructionsOk = instructions.contains("v1.0.0")
+      && instructions.contains("ade_get_started(format=compact)")
+      && kernel.dxSecretFree(instructions)
+
+    // 2. ade_get_started compact + json modes.
+    let gsCompactOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_get_started\",\"arguments\":{\"intent\":\"security\",\"format\":\"compact\"}}}")
+    let gsCompactText = ((parseJsonObj(gsCompactOut.responses.first ?? "")?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    let gsJsonOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_get_started\",\"arguments\":{\"intent\":\"codegraph\",\"format\":\"json\"}}}")
+    let gsJsonText = ((parseJsonObj(gsJsonOut.responses.first ?? "")?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    let gsJsonObj = parseJsonObj(gsJsonText)
+    let getStartedOk = gsCompactText.contains("ade_grailguard_check")
+      && gsCompactText.contains("ade://dx/guide")
+      && (gsJsonObj?["ok"] as? Bool) == true
+      && (gsJsonObj?["intent"] as? String) == "codegraph"
+      && ((gsJsonObj?["tools"] as? [String])?.contains("ade_codegraph") == true)
+
+    // 3. ade_integration_kit across all 7 ADEs + "all" bundle.
+    let expectedAdes = ["antigravity", "claude-code", "cursor", "windsurf", "zed", "codex", "gemini-cli"]
+    var all7Ok = true
+    for ade in expectedAdes {
+      let out = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_integration_kit\",\"arguments\":{\"ade\":\"\(ade)\"}}}")
+      let txt = ((parseJsonObj(out.responses.first ?? "")?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+      guard let kit = parseJsonObj(txt),
+            (kit["ok"] as? Bool) == true,
+            (kit["ade"] as? String) == ade,
+            let snippet = kit["snippet"] as? String,
+            let skCmd = kit["skillInstallCmd"] as? String,
+            skCmd.contains("--install-ade-skills"),
+            kernel.dxSecretFree(snippet) else {
+        all7Ok = false
+        break
+      }
+      if ade == "codex" {
+        if (kit["format"] as? String) != "toml" || !snippet.contains("[mcp_servers.alien_harness]") { all7Ok = false }
+      } else {
+        if (kit["format"] as? String) != "json" || parseJsonObj(snippet) == nil { all7Ok = false }
+      }
+    }
+    let allBundle = router.exportAdeConfig(ade: "all", workspace: workspace)
+    let allBundleObj = parseJsonObj(allBundle.text)
+    let allBundleOk = allBundle.ok && ((allBundleObj?["templates"] as? [String: Any])?.count == 7)
+
+    // 4. ade://dx/guide resource listed and readable.
+    let resList = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\"}").responses.first ?? ""
+    let resRead = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"ade://dx/guide\"}}").responses.first ?? ""
+    let resourceOk = resList.contains("ade://dx/guide") && resRead.contains("Alien Harness ADE Guide v1.0.0")
+
+    // 5. Structured error remediation JSON on unknown tool, unknown ADE, invalid format, and missing name.
+    func checkRem(_ out: ProtocolHandleOutput, code: String, retryable: Bool) -> Bool {
+      let res = parseJsonObj(out.responses.first ?? "")?["result"] as? [String: Any]
+      guard (res?["isError"] as? Bool) == true,
+            let txt = (res?["content"] as? [[String: Any]])?.first?["text"] as? String,
+            let rem = parseJsonObj(txt) else { return false }
+      return (rem["ok"] as? Bool) == false
+        && (rem["code"] as? String) == code
+        && !((rem["cause"] as? String) ?? "").isEmpty
+        && !((rem["next_action"] as? String) ?? "").isEmpty
+        && (rem["retryable"] as? Bool) == retryable
+    }
+    let unkToolOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}")
+    let unkAdeOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_integration_kit\",\"arguments\":{\"ade\":\"vim\"}}}")
+    let badFmtOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_get_started\",\"arguments\":{\"format\":\"xml\"}}}")
+    let missNameOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{}}")
+    let missNameErrData = (parseJsonObj(missNameOut.responses.first ?? "")?["error"] as? [String: Any])?["data"] as? [String: Any]
+    let remediationOk = checkRem(unkToolOut, code: "unknown_tool", retryable: false)
+      && checkRem(unkAdeOut, code: "unknown_ade", retryable: true)
+      && checkRem(badFmtOut, code: "invalid_args", retryable: true)
+      && (missNameErrData?["code"] as? String) == "invalid_args"
+
+    // 6. Secret safety across all 5 secret prefixes.
+    let secretSamples = ["sk-1234567890", "ghp_abcdefghij", "AKIAIOSFODNN7EXAMPLE", "AIzaSyD123456789", "Bearer tok_12345678"]
+    var secretSafeOk = true
+    for sample in secretSamples {
+      if kernel.dxSecretFree(sample) { secretSafeOk = false }
+      let exp = router.exportAdeConfig(ade: "cursor", binPath: "/opt/ade", workspace: "/ws/\(sample)")
+      if exp.ok || exp.text.contains(sample) { secretSafeOk = false }
+      let gsSec = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_get_started\",\"arguments\":{\"intent\":\"\(sample)\"}}}")
+      if (gsSec.responses.first ?? "").contains(sample) { secretSafeOk = false }
+    }
+
+    // 7. --install-ade-skills into a temp dir preserves unrelated existing skill and rejects traversal/symlinks.
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("ade-dx-skills-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tmp) }
+    var installOk = false
+    var installTraversalOk = false
+    do {
+      let keepDir = tmp.appendingPathComponent("unrelated-skill")
+      try fm.createDirectory(at: keepDir, withIntermediateDirectories: true)
+      let keepFile = keepDir.appendingPathComponent("SKILL.md")
+      try "keep-me-unchanged".write(to: keepFile, atomically: true, encoding: .utf8)
+      let inst = installAdeSkills(workspace: workspace, targetDir: tmp.path, kernel: kernel)
+      let keptBody = try String(contentsOf: keepFile, encoding: .utf8)
+      installOk = inst.ok
+        && inst.installed.contains("alien-harness-ade")
+        && inst.installed.contains("alien-harness-devtools")
+        && fm.fileExists(atPath: tmp.appendingPathComponent("alien-harness-ade/SKILL.md").path)
+        && fm.fileExists(atPath: tmp.appendingPathComponent("alien-harness-devtools/SKILL.md").path)
+        && keptBody == "keep-me-unchanged"
+
+      let escDir = tmp.appendingPathComponent("escaped")
+      let travPath = tmp.appendingPathComponent("a").path + "/../escaped"
+      let travRes = installAdeSkills(workspace: workspace, targetDir: travPath, kernel: kernel)
+      let travObj = parseJsonObj(travRes.json)
+
+      let symTarget = tmp.appendingPathComponent("outside-target")
+      try fm.createDirectory(at: symTarget, withIntermediateDirectories: true)
+      let symRoot = tmp.appendingPathComponent("sym-install")
+      try fm.createDirectory(at: symRoot, withIntermediateDirectories: true)
+      try fm.createSymbolicLink(at: symRoot.appendingPathComponent("alien-harness-ade"), withDestinationURL: symTarget)
+      let symRes = installAdeSkills(workspace: workspace, targetDir: symRoot.path, kernel: kernel)
+      let symObj = parseJsonObj(symRes.json)
+
+      let leafLink = tmp.appendingPathComponent("leaf-link")
+      try fm.createSymbolicLink(at: leafLink, withDestinationURL: symTarget)
+      let leafRes = installAdeSkills(workspace: workspace, targetDir: leafLink.path, kernel: kernel)
+      let leafObj = parseJsonObj(leafRes.json)
+
+      installTraversalOk = !travRes.ok
+        && (travObj?["code"] as? String) == "invalid_args"
+        && !fm.fileExists(atPath: escDir.path)
+        && !symRes.ok
+        && (symObj?["code"] as? String) == "invalid_args"
+        && !fm.fileExists(atPath: symTarget.appendingPathComponent("SKILL.md").path)
+        && !leafRes.ok
+        && (leafObj?["code"] as? String) == "invalid_args"
+    } catch {
+      installOk = false
+      installTraversalOk = false
+    }
+
+    let ok = kernel.isPureAlienActive && instructionsOk && getStartedOk && all7Ok && allBundleOk && resourceOk && remediationOk && secretSafeOk && installOk && installTraversalOk
+    let summary: [String: Any] = [
+      "ok": ok,
+      "agulPureAlienKernel": kernel.isPureAlienActive,
+      "instructionsOk": instructionsOk,
+      "getStartedOk": getStartedOk,
+      "all7AdesOk": all7Ok,
+      "allBundleOk": allBundleOk,
+      "resourceGuideOk": resourceOk,
+      "remediationOk": remediationOk,
+      "secretSafeOk": secretSafeOk,
+      "installSkillsOk": installOk,
+      "installTraversalOk": installTraversalOk,
+    ]
+    if let d = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
+       let s = String(data: d, encoding: .utf8) {
+      print(s)
+    }
+    return ok ? 0 : 1
+  }
+
   private static func isSortedDesc(_ items: [ImportedSession]) -> Bool {
     guard items.count >= 2 else { return true }
     for i in 0..<(items.count - 1) {
@@ -1101,7 +1417,7 @@ enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":16") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":17") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)

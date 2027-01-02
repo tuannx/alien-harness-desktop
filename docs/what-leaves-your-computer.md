@@ -8,7 +8,7 @@ every `make verify` run and exposed live via the `ade_egress_audit` MCP tool.
 ## Summary
 
 - **No telemetry, crash reporting, or analytics phone-home.**
-- **All 16 Pure-Alien leaf plugins compile with `--strict-types --caps none`** and
+- **All 17 Pure-Alien leaf plugins compile with `--strict-types --caps none`** and
   perform zero network, filesystem, or subprocess egress.
 - **Voice and local compute stay on-device.** Local VAD/ASR (`alien-speech`) processes
   audio on your machine and does not stream audio to cloud providers.
@@ -38,6 +38,7 @@ network, filesystem, and process capabilities statically:
 | `interrupt_guard` | `none` | `none` | `local-memory` | `in-process` | Double-Esc and hard-stop halt latch across all 13 ADE panes. |
 | `egress_manifest` | `none` | `none` | `local-memory` | `in-process` | Capability and egress contract validator. |
 | `vitals_advisor` | `none` | `none` | `local-memory` | `in-process` | Memory, swap, disk, cache, and idle-server advice rules. |
+| `agentic_dx` | `none` | `none` | `local-memory` | `in-process` | SSOT DX instructions, intent routing, ADE templates, and remediation. |
 
 ## Host & Runtime Data Paths
 

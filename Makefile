@@ -15,7 +15,7 @@ PIT_MIN_SCORE ?= 9000
 AGUL_MODS := desktop_ir rpc_runtime protocol_router surface_planner
 AGUL_SRCS := $(patsubst %,src/agul/%.aln,$(AGUL_MODS)) src/agul/agul_kernel.aln
 AGUL_TESTS := $(patsubst %,tests/agul/%_test.aln,$(AGUL_MODS))
-PLUGINS := desktop_ir action_cards chunked_list command_palette goal_driver plugin_registry model_registry session_sync protocol_gateway grailguard automation_scheduler trajectory_review dev_gate interrupt_guard egress_manifest vitals_advisor
+PLUGINS := desktop_ir action_cards chunked_list command_palette goal_driver plugin_registry model_registry session_sync protocol_gateway grailguard automation_scheduler trajectory_review dev_gate interrupt_guard egress_manifest vitals_advisor agentic_dx
 PLUGIN_SRCS := $(patsubst %,src/plugins/%.aln,$(PLUGINS))
 TEST_SRCS := $(patsubst %,tests/pit_%_test.aln,$(PLUGINS))
 HANDWRITTEN_ALN := $(PLUGIN_SRCS) $(TEST_SRCS) $(AGUL_SRCS) $(AGUL_TESTS) src/ade/ade_cli.aln src/ade/ade_touch_ui.aln
@@ -109,6 +109,7 @@ swift-build:
 	macos/AlienHarnessADE/.build/release/AlienHarnessADE --smoke-vitals --harness "$(HARNESS_BIN)" --workspace "$(CURDIR)"
 	macos/AlienHarnessADE/.build/release/AlienHarnessADE --smoke-dev-tools --workspace "$(CURDIR)"
 	macos/AlienHarnessADE/.build/release/AlienHarnessADE --smoke-protocols --harness "$(HARNESS_BIN)" --workspace "$(CURDIR)"
+	macos/AlienHarnessADE/.build/release/AlienHarnessADE --smoke-dx --harness "$(HARNESS_BIN)" --workspace "$(CURDIR)"
 	macos/AlienHarnessADE/.build/release/AlienHarnessADE --verify-window --workspace "$(CURDIR)"
 
 macos-app: build/alien-harness-desktop swift-build
@@ -117,6 +118,8 @@ macos-app: build/alien-harness-desktop swift-build
 	@cp macos/AlienHarnessADE/.build/release/AlienHarnessADE build/AlienHarnessADE.app/Contents/MacOS/AlienHarnessADE
 	@cp build/alien-harness-desktop build/AlienHarnessADE.app/Contents/Resources/alien-harness-desktop
 	@chmod +x build/AlienHarnessADE.app/Contents/Resources/alien-harness-desktop
+	@rm -rf build/AlienHarnessADE.app/Contents/Resources/skills
+	@cp -R skills build/AlienHarnessADE.app/Contents/Resources/skills
 	@printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \

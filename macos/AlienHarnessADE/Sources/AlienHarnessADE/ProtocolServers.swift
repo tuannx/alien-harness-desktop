@@ -144,13 +144,95 @@ public final class DualProtocolRouter: @unchecked Sendable {
     return jsonString(payload)
   }
 
-  private func rpcError(id: Any?, code: Int, message: String) -> String {
+  private func rpcError(id: Any?, code: Int, message: String, data: Any? = nil) -> String {
+    var errObj: [String: Any] = ["code": code, "message": message]
+    if let data = data {
+      errObj["data"] = data
+    }
     var payload: [String: Any] = [
       "jsonrpc": "2.0",
-      "error": ["code": code, "message": message],
+      "error": errObj,
     ]
     payload["id"] = id ?? NSNull()
     return jsonString(payload)
+  }
+
+  private func remediationPayload(code: String, detail: String) -> [String: Any] {
+    let rem = agulKernel.dxRemediation(code: code, detail: detail)
+    return [
+      "ok": false,
+      "code": rem.code,
+      "cause": rem.cause,
+      "next_action": rem.nextAction,
+      "retryable": rem.retryable,
+    ]
+  }
+
+  private func remediationJson(code: String, detail: String) -> String {
+    jsonString(remediationPayload(code: code, detail: detail))
+  }
+
+  public func resolvedExecutablePath() -> String {
+    if let bundleExe = Bundle.main.executablePath, FileManager.default.isExecutableFile(atPath: bundleExe) {
+      return bundleExe
+    }
+    let arg0 = CommandLine.arguments.first ?? "AlienHarnessADE"
+    if arg0.hasPrefix("/") {
+      return URL(fileURLWithPath: arg0).standardizedFileURL.path
+    }
+    return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+      .appendingPathComponent(arg0).standardizedFileURL.path
+  }
+
+  public func exportAdeConfig(ade: String, binPath: String? = nil, workspace: String? = nil) -> (text: String, ok: Bool) {
+    let target = ade.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let effTarget = target.isEmpty ? "all" : target
+    let effBin = (binPath?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? resolvedExecutablePath()
+    let effWs = (workspace?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? workspacePath
+    if !agulKernel.dxSecretFree(effBin) || !agulKernel.dxSecretFree(effWs) {
+      return (remediationJson(code: "secret_rejected", detail: "config input contains secret pattern"), false)
+    }
+    if effTarget == "all" {
+      let guide = agulKernel.dxGuide()
+      var templates: [String: Any] = [:]
+      for name in guide.ades {
+        let tpl = agulKernel.dxTemplate(ade: name, binPath: effBin, workspace: effWs)
+        if !tpl.valid {
+          return (remediationJson(code: "secret_rejected", detail: tpl.notes), false)
+        }
+        templates[name] = [
+          "ade": tpl.ade,
+          "format": tpl.format,
+          "configPath": tpl.configPath,
+          "snippet": tpl.snippet,
+          "skillInstallCmd": tpl.skillCmd,
+          "notes": tpl.notes,
+          "secretFree": agulKernel.dxSecretFree(tpl.snippet),
+        ] as [String: Any]
+      }
+      return (jsonString([
+        "ok": true,
+        "ades": guide.ades,
+        "templates": templates,
+        "skillInstallCmd": "\"\(effBin)\" --install-ade-skills",
+        "secretFree": true,
+      ]), true)
+    }
+    let tpl = agulKernel.dxTemplate(ade: effTarget, binPath: effBin, workspace: effWs)
+    guard tpl.valid else {
+      let code = tpl.notes.contains("secret") ? "secret_rejected" : (tpl.ade == "unknown" ? "unknown_ade" : "invalid_args")
+      return (remediationJson(code: code, detail: effTarget), false)
+    }
+    return (jsonString([
+      "ok": true,
+      "ade": tpl.ade,
+      "format": tpl.format,
+      "configPath": tpl.configPath,
+      "snippet": tpl.snippet,
+      "skillInstallCmd": tpl.skillCmd,
+      "notes": tpl.notes,
+      "secretFree": agulKernel.dxSecretFree(tpl.snippet),
+    ]), true)
   }
 
   private func rpcNotification(method: String, params: Any) -> String {
@@ -339,6 +421,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
     case "initialize":
       let clientVer = (params["protocolVersion"] as? String) ?? "2025-03-26"
       let chosenVer = (clientVer == "2024-11-05") ? "2024-11-05" : "2025-03-26"
+      let guide = agulKernel.dxGuide()
       let result: [String: Any] = [
         "protocolVersion": chosenVer,
         "capabilities": [
@@ -349,6 +432,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
           "name": "alien-harness-desktop",
           "version": "0.2.0",
         ],
+        "instructions": guide.instructions,
       ]
       return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: result)], summary: "mcp:initialize:\(chosenVer)")
 
@@ -362,8 +446,9 @@ public final class DualProtocolRouter: @unchecked Sendable {
       return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: ["tools": Self.mcpToolsSchema.filter { only?.contains($0["name"] as? String ?? "") ?? true }])], summary: "mcp:tools/list")
 
     case "tools/call":
-      guard let toolName = params["name"] as? String else {
-        return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Missing tool name")], summary: "mcp:tools/call:invalid")
+      guard let toolName = params["name"] as? String, !toolName.isEmpty else {
+        let rem = remediationPayload(code: "invalid_args", detail: "Missing tool name")
+        return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Missing tool name", data: rem)], summary: "mcp:tools/call:invalid")
       }
       guard only?.contains(toolName) ?? true else {
         return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Unknown tool: \(toolName)")], summary: "mcp:tools/call:refused")
@@ -378,6 +463,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
 
     case "resources/list":
       let resources: [[String: Any]] = [
+        ["uri": "ade://dx/guide", "name": "Agentic DX Onboarding Guide", "mimeType": "text/markdown"],
         ["uri": "ade://config/default", "name": "Default Model Config", "mimeType": "application/json"],
         ["uri": "ade://registry/providers", "name": "models.dev Provider Registry", "mimeType": "application/json"],
         ["uri": "ade://spec/desktop", "name": "AGUL Desktop Layout Spec", "mimeType": "application/json"],
@@ -387,7 +473,11 @@ public final class DualProtocolRouter: @unchecked Sendable {
     case "resources/read":
       let uri = only == nil ? (params["uri"] as? String) ?? "" : ""
       let text: String
+      var mimeType = "application/json"
       switch uri {
+      case "ade://dx/guide":
+        text = agulKernel.dxGuide().guide
+        mimeType = "text/markdown"
       case "ade://config/default":
         text = jsonString([
           "provider": defaultProvider,
@@ -404,9 +494,10 @@ public final class DualProtocolRouter: @unchecked Sendable {
       case "ade://spec/desktop":
         text = jsonString(["layout": "dsh-3col-appframe", "panes": 13, "keybindings": 6, "protocols": ["acp-v1", "mcp-2025-03-26"]])
       default:
-        return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Unknown resource URI: \(uri)")], summary: "mcp:resources/read:missing")
+        let rem = remediationPayload(code: "unknown_resource", detail: uri)
+        return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Unknown resource URI: \(uri)", data: rem)], summary: "mcp:resources/read:missing")
       }
-      let result: [String: Any] = ["contents": [["uri": uri, "mimeType": "application/json", "text": text]]]
+      let result: [String: Any] = ["contents": [["uri": uri, "mimeType": mimeType, "text": text]]]
       return ProtocolHandleOutput(responses: [rpcResult(id: reqId, result: result)], summary: "mcp:resources/read:\(uri)")
 
     default:
@@ -419,6 +510,56 @@ public final class DualProtocolRouter: @unchecked Sendable {
 
   private func invokeMcpTool(name: String, args: [String: Any]) -> (String, Bool) {
     switch name {
+    case "ade_get_started":
+      let rawIntent = (args["intent"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "explore"
+      let intent = rawIntent.isEmpty ? "explore" : rawIntent
+      let rawFmt = (args["format"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "compact"
+      let fmt = rawFmt.isEmpty ? "compact" : rawFmt
+      guard fmt == "compact" || fmt == "json" else {
+        return (remediationJson(code: "invalid_args", detail: "format must be compact or json"), true)
+      }
+      guard agulKernel.dxSecretFree(intent) else {
+        return (remediationJson(code: "secret_rejected", detail: "intent contains secret pattern"), true)
+      }
+      let guide = agulKernel.dxGuide()
+      let route = agulKernel.dxRoute(intent: intent)
+      let cfg = runtimeConfigProvider()
+      let harnessReady = FileManager.default.isExecutableFile(atPath: harnessPath)
+      let kernelReady = agulKernel.isPureAlienActive
+      if fmt == "json" {
+        return (jsonString([
+          "ok": true,
+          "version": guide.version,
+          "instructions": guide.instructions,
+          "intent": route.intent,
+          "tools": route.tools,
+          "recommended_next_call": route.nextAction,
+          "summary": route.summary,
+          "readiness": [
+            "pureAlienKernel": kernelReady,
+            "harnessExecutable": harnessReady,
+            "workspace": workspacePath,
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "mcpToolCount": Self.mcpToolsSchema.count,
+            "supportedAdes": guide.ades,
+          ] as [String: Any],
+          "resources": ["ade://dx/guide", "ade://config/default", "ade://registry/providers", "ade://spec/desktop"],
+        ]), false)
+      }
+      let text = [
+        guide.instructions,
+        "intent=\(route.intent) tools=\(route.tools.joined(separator: ","))",
+        "next=\(route.nextAction) summary=\(route.summary)",
+        "ready: kernel=\(kernelReady) harness=\(harnessReady) model=\(cfg.provider)/\(cfg.model) tools=\(Self.mcpToolsSchema.count) guide=ade://dx/guide",
+      ].joined(separator: "\n")
+      return (text, false)
+    case "ade_integration_kit":
+      let ade = (args["ade"] as? String) ?? "all"
+      let binPath = args["binPath"] as? String
+      let ws = args["workspace"] as? String
+      let res = exportAdeConfig(ade: ade, binPath: binPath, workspace: ws)
+      return (res.text, !res.ok)
     case "alien_harness_state":
       return (queryHarnessState(), false)
     case "alien_harness_prompt":
@@ -733,7 +874,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
       return (audit.rawJson, !audit.ok)
     default:
       if ADEDevTools.readOnlyTools.contains(name), let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
-      return ("Unknown tool: \(name)", true)
+      return (remediationJson(code: "unknown_tool", detail: name), true)
     }
   }
 
@@ -866,6 +1007,29 @@ public final class DualProtocolRouter: @unchecked Sendable {
 
   public static var mcpToolsSchema: [[String: Any]] {
     [
+    [
+      "name": "ade_get_started",
+      "description": "Return compact SSOT instructions, intent-mapped minimal tool chain, readiness status, and recommended next call.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "intent": ["type": "string", "description": "Optional intent: explore, codegraph, complexity, edit-review, security, skills, sandbox, schedule, sessions, providers, trace, chat"],
+          "format": ["type": "string", "enum": ["compact", "json"], "description": "Output format (default compact)"],
+        ],
+      ],
+    ],
+    [
+      "name": "ade_integration_kit",
+      "description": "Generate ready-to-paste zero-secret MCP/ACP config snippets and skill install command for one ADE (antigravity, claude-code, cursor, windsurf, zed, codex, gemini-cli) or all.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "ade": ["type": "string", "description": "Target ADE name or all (default all)"],
+          "binPath": ["type": "string", "description": "Optional override path to AlienHarnessADE binary"],
+          "workspace": ["type": "string", "description": "Optional workspace path"],
+        ],
+      ],
+    ],
     [
       "name": "alien_harness_state",
       "description": "Query live alien-harness --mode rpc state and available slash commands.",

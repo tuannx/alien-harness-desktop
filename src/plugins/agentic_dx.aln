@@ -1,0 +1,315 @@
+;;; src/plugins/agentic_dx.aln -- Pure-Alien (--strict-types --caps none) Agentic DX leaf library.
+;;; Provides versioned SSOT instructions, intent-to-tool routing, 7-ADE integration templates,
+;;; structured error remediation envelopes, and zero-leak secret input validation.
+
+(module agentic_dx
+  (export
+    IntentRoute make-intentroute intentroute-intent intentroute-tools
+    intentroute-next-call intentroute-summary
+    AdeTemplate make-adetemplate adetemplate-ade adetemplate-format
+    adetemplate-config-path adetemplate-snippet adetemplate-skill-cmd adetemplate-notes
+    ErrorRemediation make-errorremediation errorremediation-code errorremediation-cause
+    errorremediation-next-action errorremediation-retryable
+    dx-guide-version dx-instructions dx-guide-markdown
+    dx-known-intents dx-valid-intent-p dx-route-intent
+    dx-known-ades dx-valid-ade-p dx-integration-template
+    dx-error-remediation dx-secret-free-p dx-sanitize-text)
+
+  ;; Mapped minimal MCP tool chain for one natural agent intent.
+  (struct IntentRoute
+    (intent str)
+    (tools (list str))
+    (next-call str)
+    (summary str))
+
+  ;; Ready-to-paste integration config and skill install command for one ADE host.
+  (struct AdeTemplate
+    (ade str)
+    (format str)
+    (config-path str)
+    (snippet str)
+    (skill-cmd str)
+    (notes str))
+
+  ;; Self-recovery error envelope enabling an agent to recover in one follow-up call.
+  (struct ErrorRemediation
+    (code str)
+    (cause str)
+    (next-action str)
+    (retryable bool))
+
+  ;; Return true when byte b is ASCII whitespace (space, tab, CR, LF).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Find first non-whitespace index from i.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-left-idx s (fx+ i 1) n) i))
+
+  ;; Find exclusive end index after last non-whitespace byte ending at hi.
+  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1)))) (trim-right-idx s lo (fx- hi 1)) hi))
+
+  ;; Trim leading and trailing ASCII whitespace from s.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s lo n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Convert ASCII uppercase byte [A-Z] to lowercase [a-z].
+  (def- to-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Lowercase ASCII bytes of s into a string buffer.
+  (def- lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (to-lower-byte (byte s i))))))
+
+  ;; Trim and lowercase s for case-insensitive matching.
+  (def- norm-key ((s str)) -> str
+    (let ((t-s (trim-ws s)))
+      (lower-loop t-s 0 (len t-s) (strbuf-new (len t-s)))))
+
+  ;; Return true when byte b is ASCII alphanumeric ([A-Za-z0-9]).
+  (def- alnum-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))))
+
+  ;; Check whether txt matches pfx verbatim starting at index i.
+  (def- prefix-at-p ((txt str) (i i64) (n i64) (pfx str) (j i64) (pn i64)) -> bool
+    (cond
+      ((fx>= j pn) t)
+      ((fx>= (fx+ i j) n) nil)
+      ((not (fx= (byte txt (fx+ i j)) (byte pfx j))) nil)
+      (t (prefix-at-p txt i n pfx (fx+ j 1) pn))))
+
+  ;; Return true when index i is at start-of-string or preceded by a non-alnum byte.
+  (def- boundary-before-p ((txt str) (i i64)) -> bool
+    (or (fx= i 0) (not (alnum-byte-p (byte txt (fx- i 1))))))
+
+  ;; Return true if a known secret prefix starts at index i on a word boundary.
+  (def- secret-at-p ((txt str) (i i64) (n i64)) -> bool
+    (and (boundary-before-p txt i)
+         (or (prefix-at-p txt i n "sk-" 0 3)
+             (prefix-at-p txt i n "ghp_" 0 4)
+             (prefix-at-p txt i n "AKIA" 0 4)
+             (prefix-at-p txt i n "AIza" 0 4)
+             (prefix-at-p txt i n "Bearer " 0 7))))
+
+  ;; Scan txt from i to n; return nil if any secret prefix is found.
+  (def- scan-secret-free ((txt str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((secret-at-p txt i n) nil)
+      (t (scan-secret-free txt (fx+ i 1) n))))
+
+  ;; Return true when txt contains no known secret prefixes (sk-, ghp_, AKIA, AIza, Bearer ).
+  (def dx-secret-free-p ((txt str)) -> bool
+    (scan-secret-free txt 0 (len txt)))
+
+  ;; Replace text containing a secret prefix with [REDACTED], otherwise trim and return it.
+  (def dx-sanitize-text ((txt str)) -> str
+    (if (dx-secret-free-p txt) (trim-ws txt) "[REDACTED]"))
+
+  ;; Return true when s contains no ASCII control bytes (< 32 or 127).
+  (def- no-ctrl-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) nil (no-ctrl-bytes-p s (fx+ i 1) n)))))
+
+  ;; Escape backslash (92) and double-quote (34) bytes for safe JSON/TOML double-quoted strings.
+  (def- escape-quoted-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (or (fx= b 92) (fx= b 34))
+          (escape-quoted-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 92) b))
+          (escape-quoted-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+  ;; Escape s for safe embedding inside a JSON or TOML double-quoted string literal.
+  (def- escape-quoted ((s str)) -> str
+    (escape-quoted-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Return true when s is contained in xs.
+  (def- member-str-p ((s str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal s (car xs)) t)
+      (t (member-str-p s (cdr xs)))))
+
+  ;; Return the semantic version of the SSOT agentic DX guide.
+  (def dx-guide-version () -> str
+    "1.0.0")
+
+  ;; Return compact, token-lean SSOT instructions for MCP initialize responses.
+  (def dx-instructions () -> str
+    (cat "Alien Harness ADE DX v" (dx-guide-version)
+         ": State the why before edits. Call ade_get_started(format=compact) first to map your intent to the minimal tool chain. "
+         "Report only verified evidence from tool outputs; verify before claiming pass. "
+         "Never emit or request raw secrets (pass env var names only). "
+         "Respect GrailGuard and sandbox verdicts; do not bypass denied actions. "
+         "On tool errors, read code, cause, next_action, and retryable to recover in one call."))
+
+  ;; Return concise markdown guide served at MCP resource ade://dx/guide.
+  (def dx-guide-markdown () -> str
+    (cat "# Alien Harness ADE Guide v" (dx-guide-version) "\n\n"
+         "1. Start with `ade_get_started` (`intent`, `format`: `compact` | `json`).\n"
+         "2. Explain why before changing code; cite real tool outputs.\n"
+         "3. Keep secrets out of prompts and configs; use env var names only.\n"
+         "4. Run `ade_complexity` and `ade_review_diff` after edits; verify before claiming done.\n"
+         "5. Use `ade_integration_kit` for ready-to-paste configs across 7 ADEs.\n"
+         "6. Use error envelopes (`code`, `cause`, `next_action`, `retryable`) to self-recover.\n"))
+
+  ;; Return the 12 supported natural agent intents in deterministic order.
+  (def dx-known-intents () -> (list str)
+    (list "explore" "codegraph" "complexity" "edit-review" "security" "skills"
+          "sandbox" "schedule" "sessions" "providers" "trace" "chat"))
+
+  ;; Return true when intent matches one of the 12 supported intents.
+  (def dx-valid-intent-p ((intent str)) -> bool
+    (member-str-p (norm-key intent) (dx-known-intents)))
+
+  ;; Map a natural agent intent to the minimal MCP tool chain and recommended next call.
+  (def dx-route-intent ((intent str)) -> IntentRoute
+    (let ((k (norm-key intent)))
+      (cond
+        ((equal k "explore")
+         (make-intentroute "explore" (list "ade_codegraph" "alien_harness_state" "ade_list_providers")
+                           "ade_codegraph(action=hotspots)" "Map repo hotspots and runtime readiness"))
+        ((equal k "codegraph")
+         (make-intentroute "codegraph" (list "ade_codegraph")
+                           "ade_codegraph(action=explore,query=<symbol>)" "Inspect symbol callers and callees"))
+        ((equal k "complexity")
+         (make-intentroute "complexity" (list "ade_complexity" "ade_review_diff")
+                           "ade_complexity(base=HEAD)" "Check changed-function complexity gates"))
+        ((equal k "edit-review")
+         (make-intentroute "edit-review" (list "ade_review_diff" "ade_complexity" "ade_get_trajectory")
+                           "ade_review_diff()" "Review diff stats, complexity, and trace"))
+        ((equal k "security")
+         (make-intentroute "security" (list "ade_grailguard_check" "ade_mask_secrets" "ade_sandbox_status")
+                           "ade_grailguard_check(kind=command,content=<cmd>)" "Check command safety and secret hygiene"))
+        ((equal k "skills")
+         (make-intentroute "skills" (list "ade_skills_manage" "ade_grailguard_check")
+                           "ade_skills_manage(action=list)" "List, search, vet, or install skills"))
+        ((equal k "sandbox")
+         (make-intentroute "sandbox" (list "ade_sandbox_status" "ade_grailguard_check" "ade_run_terminal")
+                           "ade_sandbox_status(writable=false)" "Inspect VM or seatbelt sandbox plan"))
+        ((equal k "schedule")
+         (make-intentroute "schedule" (list "ade_schedule_manage")
+                           "ade_schedule_manage(action=list)" "List or manage recurring tasks"))
+        ((equal k "sessions")
+         (make-intentroute "sessions" (list "ade_query_sessions" "ade_read_session")
+                           "ade_query_sessions(limit=20)" "Search and inspect imported sessions"))
+        ((equal k "providers")
+         (make-intentroute "providers" (list "ade_list_providers" "alien_harness_state")
+                           "ade_list_providers()" "Inspect providers, models, and env keys"))
+        ((equal k "trace")
+         (make-intentroute "trace" (list "ade_get_trajectory" "ade_review_diff")
+                           "ade_get_trajectory(limit=30)" "Inspect execution lanes and diff stats"))
+        ((equal k "chat")
+         (make-intentroute "chat" (list "ade_get_chat" "ade_send_chat" "ade_switch_workspace")
+                           "ade_get_chat(limit=20)" "Read live chat or dispatch a prompt"))
+        (t
+         (make-intentroute "unknown" (list "ade_get_started" "alien_harness_state")
+                           "ade_get_started(format=compact)" "Unknown intent; inspect DX guide")))))
+
+  ;; Return the 7 supported ADE integration target names.
+  (def dx-known-ades () -> (list str)
+    (list "antigravity" "claude-code" "cursor" "windsurf" "zed" "codex" "gemini-cli"))
+
+  ;; Return true when ade matches one of the 7 supported ADE hosts.
+  (def dx-valid-ade-p ((ade str)) -> bool
+    (member-str-p (norm-key ade) (dx-known-ades)))
+
+  ;; Build standard MCP stdio JSON config snippet for JSON-based ADE hosts.
+  (def- mcp-stdio-json ((bin-esc str) (ws-esc str) (include-type bool)) -> str
+    (let ((tp (if include-type "\"type\":\"stdio\"," "")))
+      (cat "{\"mcpServers\":{\"alien-harness\":{" tp
+           "\"command\":\"" bin-esc "\","
+           "\"args\":[\"--mcp\",\"--workspace\",\"" ws-esc "\"]}}}")))
+
+  ;; Build ACP custom agent_servers JSON snippet for Zed.
+  (def- zed-acp-json ((bin-esc str) (ws-esc str)) -> str
+    (cat "{\"agent_servers\":{\"Alien Harness\":{"
+         "\"type\":\"custom\","
+         "\"command\":\"" bin-esc "\","
+         "\"args\":[\"--acp\",\"--workspace\",\"" ws-esc "\"]}}}"))
+
+  ;; Build TOML MCP server config snippet for Codex.
+  (def- codex-toml ((bin-esc str) (ws-esc str)) -> str
+    (cat "[mcp_servers.alien_harness]\n"
+         "command = \"" bin-esc "\"\n"
+         "args = [\"--mcp\", \"--workspace\", \"" ws-esc "\"]\n"))
+
+  ;; Build a safe ADE integration template for one of the 7 supported ADEs.
+  ;; Fails closed on unknown ADE, control bytes, or secret prefixes in bin-path/workspace.
+  (def dx-integration-template ((ade str) (bin-path str) (workspace str)) -> AdeTemplate
+    (let ((k (norm-key ade))
+          (bp (trim-ws bin-path))
+          (ws (trim-ws workspace)))
+      (cond
+        ((or (not (dx-secret-free-p bp)) (not (dx-secret-free-p ws)))
+         (make-adetemplate k "error" "" "" "" "refused: secret pattern detected in input"))
+        ((or (not (no-ctrl-bytes-p bp 0 (len bp))) (not (no-ctrl-bytes-p ws 0 (len ws))))
+         (make-adetemplate k "error" "" "" "" "refused: control character in input"))
+        ((not (dx-valid-ade-p k))
+         (make-adetemplate "unknown" "error" "" "" ""
+                           "unknown ade; use antigravity, claude-code, cursor, windsurf, zed, codex, or gemini-cli"))
+        (t
+         (let* ((be (escape-quoted bp))
+                (we (escape-quoted ws))
+                (sk (cat "\"" bp "\" --install-ade-skills")))
+           (cond
+             ((equal k "antigravity")
+              (make-adetemplate k "json" "~/.gemini/antigravity/mcp_config.json"
+                                (mcp-stdio-json be we nil) sk "Add under mcpServers; zero secrets embedded."))
+             ((equal k "claude-code")
+              (make-adetemplate k "json" ".mcp.json"
+                                (mcp-stdio-json be we t) sk "Project-scoped MCP stdio config."))
+             ((equal k "cursor")
+              (make-adetemplate k "json" ".cursor/mcp.json"
+                                (mcp-stdio-json be we nil) sk "Workspace MCP stdio config for Cursor."))
+             ((equal k "windsurf")
+              (make-adetemplate k "json" "~/.codeium/windsurf/mcp_config.json"
+                                (mcp-stdio-json be we nil) sk "Global MCP stdio config for Windsurf."))
+             ((equal k "zed")
+              (make-adetemplate k "json" "~/.config/zed/settings.json"
+                                (zed-acp-json be we) sk "ACP v1 custom agent_servers entry for Zed."))
+             ((equal k "codex")
+              (make-adetemplate k "toml" "~/.codex/config.toml"
+                                (codex-toml be we) sk "TOML MCP stdio server block for Codex."))
+             (t
+              (make-adetemplate "gemini-cli" "json" "~/.gemini/settings.json"
+                                (mcp-stdio-json be we nil) sk "Global MCP stdio config for Gemini CLI."))))))))
+
+  ;; Build a structured self-recovery error envelope without echoing secret material.
+  (def dx-error-remediation ((code str) (detail str)) -> ErrorRemediation
+    (let ((c (norm-key code))
+          (d (dx-sanitize-text detail)))
+      (cond
+        ((equal c "unknown_tool")
+         (make-errorremediation "unknown_tool" (cat "tool not found: " d)
+                                "Call ade_get_started(format=compact) or tools/list to inspect available tools." nil))
+        ((equal c "invalid_args")
+         (make-errorremediation "invalid_args" (cat "invalid arguments: " d)
+                                "Check required properties in tools/list inputSchema and retry." t))
+        ((equal c "unknown_ade")
+         (make-errorremediation "unknown_ade" (cat "unsupported ade: " d)
+                                "Call ade_integration_kit(ade=all) or pick one of the 7 supported ADEs." t))
+        ((equal c "secret_rejected")
+         (make-errorremediation "secret_rejected" "input contains secret material"
+                                "Remove raw API keys or bearer tokens; pass env var names only." nil))
+        ((equal c "kernel_offline")
+         (make-errorremediation "kernel_offline" "pure-alien kernel unavailable"
+                                "Rebuild with make macos-app and verify bundled alien-harness-desktop." nil))
+        ((equal c "unknown_resource")
+         (make-errorremediation "unknown_resource" (cat "resource not found: " d)
+                                "Call resources/list or read ade://dx/guide." nil))
+        (t
+         (make-errorremediation (if (fx= (len c) 0) "error" c)
+                                (if (fx= (len d) 0) "request failed" d)
+                                "Call ade_get_started(format=compact) to verify server readiness." nil))))))
