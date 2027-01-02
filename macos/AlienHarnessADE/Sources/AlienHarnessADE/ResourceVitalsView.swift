@@ -1,11 +1,11 @@
 import AppKit
 import SwiftUI
 
-private func levelColor(_ level: ADEResourceGovernor.Level) -> Color {
+private func levelColor(_ level: ADEResourceGovernor.Level, palette: ADEPalette) -> Color {
   switch level {
-  case .ok: return Color.secondary
-  case .near: return Color.orange
-  case .over: return Color.red
+  case .ok: return palette.fgMuted
+  case .near: return palette.statusWarning
+  case .over: return palette.statusDanger
   }
 }
 
@@ -19,6 +19,9 @@ struct ADEResourceChip: View {
   let resources: ADEResourceGovernor
   let advisor: ADEVitalsAdvisor
   @State private var showPopover = false
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   var body: some View {
     Button { showPopover.toggle() } label: {
@@ -26,18 +29,19 @@ struct ADEResourceChip: View {
         bar(Double(resources.memoryMB) / Double(max(1, resources.limits.memoryMB)), resources.memoryLevel)
         bar(diskFraction, resources.diskLevel)
         if advisor.suggestions.contains(where: \.isWarning) {
-          Circle().fill(Color.orange).frame(width: 5, height: 5).padding(.bottom, 3)
+          Circle().fill(palette.statusWarning).frame(width: 5, height: 5).padding(.bottom, 3)
         }
       }
       .padding(.horizontal, 7)
       .padding(.vertical, 5)
-      .background(Color.white.opacity(0.05))
-      .clipShape(RoundedRectangle(cornerRadius: 5))
+      .background(palette.surfaceSubtle)
+      .clipShape(RoundedRectangle(cornerRadius: ADETypography.radiusSmall))
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEPressableButtonStyle())
     .help(summary)
     .accessibilityLabel("Resource use")
+    .accessibilityHint("Shows memory, disk usage, and vitals suggestions")
     .accessibilityValue(summary)
     .popover(isPresented: $showPopover, arrowEdge: .top) { ADEResourcePopover(resources: resources, advisor: advisor) }
   }
@@ -55,8 +59,8 @@ struct ADEResourceChip: View {
 
   private func bar(_ fraction: Double, _ level: ADEResourceGovernor.Level) -> some View {
     ZStack(alignment: .bottom) {
-      Capsule().fill(Color.white.opacity(0.12))
-      Capsule().fill(levelColor(level)).frame(height: max(2, 11 * min(1, fraction)))
+      Capsule().fill(palette.meterTrack)
+      Capsule().fill(levelColor(level, palette: palette)).frame(height: max(2, 11 * min(1, fraction)))
     }
     .frame(width: 3, height: 11)
   }
@@ -65,6 +69,9 @@ struct ADEResourceChip: View {
 struct ADEResourcePopover: View {
   let resources: ADEResourceGovernor
   let advisor: ADEVitalsAdvisor
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var palette: ADEPalette { ADEPalette.forScheme(colorScheme) }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -101,10 +108,11 @@ struct ADEResourcePopover: View {
         .fixedSize(horizontal: false, vertical: true)
       Text("Older chat in RAM: \(sizeText(resources.compressedBytes)) · Written to disk since launch: \(sizeText(resources.writtenBytes)) · Free disk: \(resources.freeDiskGB) GB")
         .font(.caption2)
-        .foregroundStyle(.tertiary)
+        .monospacedDigit()
+        .foregroundStyle(palette.fgMuted)
         .fixedSize(horizontal: false, vertical: true)
       if !resources.saveError.isEmpty {
-        Text(resources.saveError).font(.caption2).foregroundStyle(.red)
+        Text(resources.saveError).font(.caption2).foregroundStyle(palette.statusDanger)
       }
 
       if !advisor.suggestions.isEmpty || !advisor.actionError.isEmpty {
@@ -112,7 +120,7 @@ struct ADEResourcePopover: View {
         Text("Suggestions").font(.caption.bold())
         ForEach(advisor.suggestions) { ADESuggestionRow(suggestion: $0, advisor: advisor) }
         if !advisor.actionError.isEmpty {
-          Text(advisor.actionError).font(.caption2).foregroundStyle(.red)
+          Text(advisor.actionError).font(.caption2).foregroundStyle(palette.statusDanger)
         }
       }
     }
@@ -126,11 +134,11 @@ struct ADEResourcePopover: View {
       HStack {
         Text(label).font(.caption)
         Spacer()
-        Text(value).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+        Text(value).font(.system(.caption, design: .monospaced)).monospacedDigit().foregroundStyle(palette.fgSecondary)
       }
       ProgressView(value: min(used, limit), total: max(limit, 1))
         .progressViewStyle(.linear)
-        .tint(level == .ok ? Color.accentColor : levelColor(level))
+        .tint(level == .ok ? palette.accentHero : levelColor(level, palette: palette))
     }
   }
 
@@ -141,7 +149,7 @@ struct ADEResourcePopover: View {
       HStack {
         Text(label).font(.caption)
         Spacer()
-        Text(unit).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+        Text(unit).font(.system(.caption, design: .monospaced)).monospacedDigit().foregroundStyle(palette.fgSecondary)
       }
       Slider(value: Binding(
         get: { Double(resources.config[keyPath: value]) },

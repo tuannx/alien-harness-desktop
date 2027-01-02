@@ -169,8 +169,8 @@ final class ADEAppDelegate: NSObject, NSApplicationDelegate {
     win.title = "Alien Harness ADE"
     win.titlebarAppearsTransparent = true
     win.titleVisibility = .hidden
-    win.appearance = NSAppearance(named: .darkAqua)
-    win.backgroundColor = NSColor(calibratedRed: 0.086, green: 0.090, blue: 0.102, alpha: 1.0)
+    win.appearance = vm.themeMode.nsAppearance
+    win.backgroundColor = ADEPalette.forThemeOrSystem(vm.themeMode).canvasGroundRGB.nsColor
     win.minSize = NSSize(width: 960, height: 600)
     win.contentViewController = NSHostingController(
       rootView: ADEDesktopView(
@@ -864,6 +864,7 @@ public enum AlienHarnessADEntry {
     let verifyWin = args.contains("--verify-window")
     let demoChat = args.contains("--demo-chat")
     let snapshotPath = flagValue("--snapshot", in: args)
+    let cliTheme = ADEThemeMode.parseCLI(flagValue("--theme", in: args))
     let harness = explicitHarness ?? (FileManager.default.isExecutableFile(atPath: defaultHarness) ? defaultHarness : nil)
     let cliProvider = flagValue("--provider", in: args)
     let cliModel = flagValue("--model", in: args)
@@ -929,7 +930,7 @@ public enum AlienHarnessADEntry {
           rich,
         ])
       }
-      let vm = ADEViewModel()
+      let vm = ADEViewModel(themeOverride: cliTheme)
       let sessionStore = SessionStore()
       if verifyWin && demoChat {
         let activeWs = URL(fileURLWithPath: workspace).lastPathComponent
@@ -1949,7 +1950,7 @@ public enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":22") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":23") == true)
       && egressSpoofOk
       && (mcpDeciderDeny.responses.first?.contains("dtd-ambiguous-delete") == true)
       && (mcpDeciderDeny.responses.first?.contains("\"isError\":true") == true)
