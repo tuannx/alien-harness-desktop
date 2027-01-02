@@ -12,6 +12,8 @@
   (import automation_scheduler :as sch)
   (import trajectory_review :as tr)
   (import dev_gate :as dg)
+  (import interrupt_guard :as ig)
+  (import egress_manifest :as em)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -52,6 +54,134 @@
          ",\"ok\":true,\"pass\":" (if (dg/gateverdict-pass v) "true" "false")
          ",\"rule\":" (js/json-quote-str (dg/gateverdict-rule v))
          ",\"reason\":" (js/json-quote-str (dg/gateverdict-reason v)) extra "}"))
+
+  ;; Serialize an InterruptState to JSONL response format.
+  (def- ig-state-json ((id str) (st ig/InterruptState) (extra str)) -> str
+    (cat "{\"id\":" (js/json-quote-str id)
+         ",\"ok\":true,\"phase\":" (js/json-quote-str (ig/interrupt-phase-str st))
+         ",\"firstEscMs\":" (str (ig/interruptstate-first-esc-ms st))
+         ",\"haltFrame\":" (str (ig/interruptstate-halt-frame st))
+         ",\"lastReason\":" (js/json-quote-str (ig/interruptstate-last-reason st))
+         ",\"haltPane\":" (js/json-quote-str (ig/interruptstate-halt-pane st))
+         ",\"blockedCount\":" (str (ig/interruptstate-blocked-count st)) extra "}"))
+
+  ;; Reconstruct an InterruptState from a JSONL request object.
+  (def- (ig-state-from-obj v) ((obj (map str v))) -> ig/InterruptState
+    (let* ((ps (j-str obj "phase" "armed"))
+           (ph (cond
+                 ((equal ps "halted") 'halted)
+                 ((equal ps "esc-pending") 'esc-pending)
+                 (t 'armed))))
+      (ig/make-interruptstate ph
+                              (j-int obj "firstEscMs" -1)
+                              (j-int obj "haltFrame" -1)
+                              (j-str obj "lastReason" "armed")
+                              (j-str obj "haltPane" "")
+                              (j-int obj "blockedCount" 0))))
+
+  ;; Convert a planner state wire string into a symbol.
+  (def- planner-sym ((s str)) -> sym
+    (cond
+      ((equal s "planning") 'planning)
+      ((equal s "executing") 'executing)
+      ((equal s "streaming") 'streaming)
+      ((equal s "waiting-approval") 'waiting-approval)
+      (t 'idle)))
+
+  ;; Handle interrupt guard ops (ig_*).
+  (def- (dispatch-ig-op v) ((id str) (op str) (obj (map str v))) -> str
+    (let ((st (ig-state-from-obj obj)))
+      (cond
+        ((equal op "ig_on_esc")
+         (ig-state-json id (ig/interrupt-on-esc st (j-int obj "nowMs" 0)
+                                                (j-int obj "frame" 0)
+                                                (j-str obj "paneId" "chat")) ""))
+        ((equal op "ig_tick")
+         (ig-state-json id (ig/interrupt-tick st (j-int obj "nowMs" 0)) ""))
+        ((equal op "ig_halt")
+         (ig-state-json id (ig/interrupt-halt st (j-int obj "frame" 0)
+                                              (j-str obj "paneId" "chat")
+                                              (j-str obj "reason" "explicit-halt")) ""))
+        ((equal op "ig_reset")
+         (ig-state-json id (ig/interrupt-reset st (j-bool obj "confirmedSafe" nil)) ""))
+        ((equal op "ig_check")
+         (let* ((pane (j-str obj "paneId" "chat"))
+                (psym (planner-sym (j-str obj "plannerState" "idle")))
+                (fr (j-int obj "frame" 0))
+                (ok (ig/dispatch-allowed-p st pane psym fr))
+                (st2 (if ok st (ig/interrupt-record-block st)))
+                (all-blk (ig/all-panes-blocked-p st psym fr)))
+           (ig-state-json id st2
+             (cat ",\"allowed\":" (if ok "true" "false")
+                  ",\"allPanesBlocked\":" (if all-blk "true" "false")))))
+        (t
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}")))))
+
+  ;; Serialize one EgressEntry as a JSON object string.
+  (def- egress-entry-json ((e em/EgressEntry)) -> str
+    (cat "{\"pluginId\":" (js/json-quote-str (em/egressentry-plugin-id e))
+         ",\"caps\":" (js/json-quote-str (em/egressentry-caps e))
+         ",\"egressClass\":" (js/json-quote-str (em/egressentry-egress-class e))
+         ",\"destination\":" (js/json-quote-str (em/egressentry-destination e))
+         ",\"route\":" (js/json-quote-str (em/egressentry-route e))
+         ",\"disclosure\":" (js/json-quote-str (em/egressentry-disclosure e)) "}"))
+
+  ;; Serialize a list of EgressEntry values as a JSON array.
+  (def- egress-list-loop ((xs (list em/EgressEntry)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((pfx (if first "" ","))
+             (item (cat pfx (egress-entry-json (car xs)))))
+        (egress-list-loop (cdr xs) nil (strbuf-push-str! sb item)))))
+
+  ;; Return JSON array string for entries.
+  (def- egress-list-json ((xs (list em/EgressEntry))) -> str
+    (egress-list-loop xs t (strbuf-push-byte! (strbuf-new 1024) 91)))
+
+  ;; Extract plugin IDs from a list of EgressEntry records.
+  (def- egress-ids ((xs (list em/EgressEntry))) -> (list str)
+    (if (null xs) nil (cons (em/egressentry-plugin-id (car xs)) (egress-ids (cdr xs)))))
+
+  ;; Handle egress manifest ops (egress_*).
+  (def- (dispatch-egress-op v) ((id str) (op str) (obj (map str v))) -> str
+    (let ((manifest (em/default-egress-manifest)))
+      (cond
+        ((equal op "egress_audit")
+         (let* ((rp (em/default-runtime-paths))
+                (v-plug (em/validate-manifest-for-plugins manifest (egress-ids manifest)))
+                (v-rt (em/validate-all-entries rp))
+                (all-ok (and (em/egressverdict-pass v-plug) (em/egressverdict-pass v-rt)))
+                (zero-ok (em/all-zero-egress-p manifest))
+                (proof (if (and all-ok zero-ok) "caps-none-zero-egress-verified" "failed")))
+           (cat "{\"id\":" (js/json-quote-str id)
+                ",\"ok\":true,\"valid\":" (if all-ok "true" "false")
+                ",\"rule\":" (js/json-quote-str (em/egressverdict-rule v-plug))
+                ",\"pluginCount\":" (str (len manifest))
+                ",\"zeroEgressCount\":" (str (em/count-zero-egress manifest))
+                ",\"capsNoneZeroEgressProof\":" (js/json-quote-str proof)
+                ",\"plugins\":" (egress-list-json manifest)
+                ",\"runtimePaths\":" (egress-list-json rp) "}")))
+        ((equal op "egress_check")
+         (let* ((pid (j-str obj "pluginId" ""))
+                (caps (j-str obj "caps" "none"))
+                (has-custom (fx> (len (j-str obj "egressClass" "")) 0))
+                (v (if has-custom
+                     (em/validate-egress-entry
+                       (em/make-egressentry pid caps (j-str obj "egressClass" "")
+                                            (j-str obj "destination" "")
+                                            (j-str obj "route" "")
+                                            (j-str obj "disclosure" ""))
+                       caps)
+                     (em/validate-plugin-egress manifest pid caps))))
+           (cat "{\"id\":" (js/json-quote-str id)
+                ",\"ok\":true,\"pass\":" (if (em/egressverdict-pass v) "true" "false")
+                ",\"rule\":" (js/json-quote-str (em/egressverdict-rule v))
+                ",\"pluginId\":" (js/json-quote-str (em/egressverdict-plugin-id v))
+                ",\"reason\":" (js/json-quote-str (em/egressverdict-reason v)) "}")))
+        (t
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}")))))
 
   ;; Handle the developer gate ops (dev_*), kept apart from dispatch-op.
   (def- (dispatch-dev-op v) ((id str) (op str) (obj (map str v))) -> str
@@ -247,9 +377,14 @@
           (if (not (mapp v))
             "{\"id\":\"\",\"ok\":false,\"error\":\"non_object\"}"
             (let ((op (j-str v "op" "")))
-              (if (fx= (string-find op "dev_" 0) 0)
-                (dispatch-dev-op (j-str v "id" "") op v)
-                (dispatch-op (j-str v "id" "") op v))))))))
+              (cond
+                ((fx= (string-find op "dev_" 0) 0)
+                 (dispatch-dev-op (j-str v "id" "") op v))
+                ((fx= (string-find op "ig_" 0) 0)
+                 (dispatch-ig-op (j-str v "id" "") op v))
+                ((fx= (string-find op "egress_" 0) 0)
+                 (dispatch-egress-op (j-str v "id" "") op v))
+                (t (dispatch-op (j-str v "id" "") op v)))))))))
 
   ;; Persistent stdio JSONL server loop (exits cleanly on EOF).
   (def serve-kernel-stdio () -> i64 !io
@@ -260,7 +395,7 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 13 kernel JSONL ops in-process.
+  ;; Verify all 24 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
           (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
@@ -278,7 +413,14 @@
           (r14 (handle-kernel-line "{\"id\":\"14\",\"op\":\"sched_validate\",\"schedId\":\"weekly\",\"title\":\"Weekly audit\",\"cron\":\"0 17 * * 5\",\"prompt\":\"Summarize repo status\",\"enabled\":true,\"lastRun\":0,\"intervalSec\":604800}"))
           (r15 (handle-kernel-line "{\"id\":\"15\",\"op\":\"sched_due\",\"enabled\":true,\"lastRun\":100,\"intervalSec\":60,\"nowSec\":165}"))
           (r16 (handle-kernel-line "{\"id\":\"16\",\"op\":\"diff_stats\",\"diff\":\"diff --git a/x b/x\\n+new\\n-old\"}"))
-          (r17 (handle-kernel-line "{\"id\":\"17\",\"op\":\"traj_summarize\",\"k1\":\"user\",\"k2\":\"thinking\",\"k3\":\"bash\",\"d1\":5,\"d2\":100,\"d3\":25,\"turns\":1}")))
+          (r17 (handle-kernel-line "{\"id\":\"17\",\"op\":\"traj_summarize\",\"k1\":\"user\",\"k2\":\"thinking\",\"k3\":\"bash\",\"d1\":5,\"d2\":100,\"d3\":25,\"turns\":1}"))
+          (r18 (handle-kernel-line "{\"id\":\"18\",\"op\":\"ig_on_esc\",\"phase\":\"armed\",\"firstEscMs\":-1,\"haltFrame\":-1,\"nowMs\":1000,\"frame\":1,\"paneId\":\"chat\"}"))
+          (r19 (handle-kernel-line "{\"id\":\"19\",\"op\":\"ig_on_esc\",\"phase\":\"esc-pending\",\"firstEscMs\":1000,\"haltFrame\":-1,\"nowMs\":1500,\"frame\":2,\"paneId\":\"chat\"}"))
+          (r20 (handle-kernel-line "{\"id\":\"20\",\"op\":\"ig_check\",\"phase\":\"halted\",\"firstEscMs\":1000,\"haltFrame\":2,\"paneId\":\"terminal\",\"plannerState\":\"executing\",\"frame\":3}"))
+          (r21 (handle-kernel-line "{\"id\":\"21\",\"op\":\"ig_halt\",\"phase\":\"armed\",\"firstEscMs\":-1,\"haltFrame\":-1,\"frame\":9,\"paneId\":\"diff\",\"reason\":\"manual\"}"))
+          (r22 (handle-kernel-line "{\"id\":\"22\",\"op\":\"ig_reset\",\"phase\":\"halted\",\"firstEscMs\":-1,\"haltFrame\":9,\"confirmedSafe\":false}"))
+          (r23 (handle-kernel-line "{\"id\":\"23\",\"op\":\"egress_audit\"}"))
+          (r24 (handle-kernel-line "{\"id\":\"24\",\"op\":\"egress_check\",\"pluginId\":\"evil\",\"caps\":\"none\",\"egressClass\":\"opt-in-cloud\",\"destination\":\"api\",\"route\":\"https\",\"disclosure\":\"leak\"}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
@@ -300,4 +442,13 @@
            (fx>= (string-find r14 "\"valid\":true" 0) 0)
            (fx>= (string-find r15 "\"due\":true" 0) 0)
            (fx>= (string-find r16 "\"files\":1" 0) 0)
-           (fx>= (string-find r17 "\"totalMs\":130" 0) 0)))))
+           (fx>= (string-find r17 "\"totalMs\":130" 0) 0)
+           (fx>= (string-find r18 "\"phase\":\"esc-pending\"" 0) 0)
+           (fx>= (string-find r19 "\"phase\":\"halted\"" 0) 0)
+           (fx>= (string-find r20 "\"allowed\":false" 0) 0)
+           (fx>= (string-find r20 "\"allPanesBlocked\":true" 0) 0)
+           (fx>= (string-find r21 "\"phase\":\"halted\"" 0) 0)
+           (fx>= (string-find r22 "\"phase\":\"halted\"" 0) 0)
+           (fx>= (string-find r23 "\"capsNoneZeroEgressProof\":\"caps-none-zero-egress-verified\"" 0) 0)
+           (fx>= (string-find r23 "\"pluginCount\":15" 0) 0)
+           (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)))))

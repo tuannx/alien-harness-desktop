@@ -277,6 +277,13 @@ public final class DualProtocolRouter: @unchecked Sendable {
       guard let sid = params["sessionId"] as? String, !sid.isEmpty else {
         return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Missing sessionId")], summary: "acp:prompt:invalid")
       }
+      let igCheck = agulKernel.interruptCheck(paneId: "chat", plannerState: "executing")
+      if !igCheck.allowed {
+        return ProtocolHandleOutput(
+          responses: [rpcError(id: reqId, code: -32001, message: "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))")],
+          summary: "acp:session/prompt:halted"
+        )
+      }
       let blocks = (params["prompt"] as? [[String: Any]]) ?? []
       let promptText = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
       let maskedPrompt = ADESecretMasker.mask(promptText)
@@ -406,6 +413,17 @@ public final class DualProtocolRouter: @unchecked Sendable {
     case "alien_harness_prompt":
       let p = (args["prompt"] as? String) ?? ""
       if p.isEmpty { return ("Missing required argument: prompt", true) }
+      let igCheck = agulKernel.interruptCheck(paneId: "chat", plannerState: "executing")
+      if !igCheck.allowed {
+        return (jsonString([
+          "ok": false,
+          "blocked": true,
+          "phase": igCheck.state.phase,
+          "lastReason": igCheck.state.lastReason,
+          "blockedCount": igCheck.state.blockedCount,
+          "error": "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))",
+        ]), true)
+      }
       return (runHarnessQuickPrompt(prompt: p), false)
     case "ade_list_providers":
       let list = catalogProviders.map { p in
@@ -526,6 +544,17 @@ public final class DualProtocolRouter: @unchecked Sendable {
       guard !prompt.isEmpty else {
         return (jsonString(["ok": false, "error": "Missing required argument: prompt"]), true)
       }
+      let igCheck = agulKernel.interruptCheck(paneId: "chat", plannerState: "executing")
+      if !igCheck.allowed {
+        return (jsonString([
+          "ok": false,
+          "blocked": true,
+          "phase": igCheck.state.phase,
+          "lastReason": igCheck.state.lastReason,
+          "blockedCount": igCheck.state.blockedCount,
+          "error": "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))",
+        ]), true)
+      }
       if let bridge = liveBridge {
         let r = bridge.sendLiveChat(prompt, waitForReply, timeoutSec)
         return (jsonString([
@@ -602,6 +631,17 @@ public final class DualProtocolRouter: @unchecked Sendable {
       guard !cmd.isEmpty else {
         return (jsonString(["ok": false, "error": "Missing required argument: command"]), true)
       }
+      let igCheck = agulKernel.interruptCheck(paneId: "terminal", plannerState: "executing")
+      if !igCheck.allowed {
+        return (jsonString([
+          "ok": false,
+          "blocked": true,
+          "phase": igCheck.state.phase,
+          "lastReason": igCheck.state.lastReason,
+          "blockedCount": igCheck.state.blockedCount,
+          "error": "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))",
+        ]), true)
+      }
       if let g = governanceBridge {
         return (g.runTerminal(cmd, ws), false)
       }
@@ -634,6 +674,49 @@ public final class DualProtocolRouter: @unchecked Sendable {
         return (rb.getTrajectory(limit), false)
       }
       return (jsonString(["ok": true, "turns": 0, "events": [] as [Any]]), false)
+    case "ade_interrupt_control":
+      let action = ((args["action"] as? String) ?? "status").lowercased()
+      let paneId = (args["paneId"] as? String) ?? "chat"
+      let reason = (args["reason"] as? String) ?? "explicit-halt"
+      let confirmedSafe = (args["confirmedSafe"] as? Bool) ?? false
+      let plannerState = (args["plannerState"] as? String) ?? "idle"
+      let nowMs = args["nowMs"] as? Int
+      switch action {
+      case "status":
+        let st = agulKernel.interruptStatus()
+        var out = st.toDictionary()
+        out["ok"] = true
+        return (jsonString(out), false)
+      case "esc":
+        let st = agulKernel.interruptEsc(paneId: paneId, nowMs: nowMs)
+        var out = st.toDictionary()
+        out["ok"] = true
+        return (jsonString(out), false)
+      case "halt":
+        let st = agulKernel.interruptHalt(paneId: paneId, reason: reason)
+        var out = st.toDictionary()
+        out["ok"] = true
+        return (jsonString(out), false)
+      case "reset":
+        let st = agulKernel.interruptReset(confirmedSafe: confirmedSafe)
+        var out = st.toDictionary()
+        out["ok"] = (st.phase == "armed")
+        return (jsonString(out), st.phase != "armed")
+      case "check":
+        let chk = agulKernel.interruptCheck(paneId: paneId, plannerState: plannerState)
+        var out = chk.state.toDictionary()
+        out["ok"] = true
+        out["allowed"] = chk.allowed
+        out["allPanesBlocked"] = chk.allPanesBlocked
+        out["paneId"] = paneId
+        out["plannerState"] = plannerState
+        return (jsonString(out), !chk.allowed)
+      default:
+        return (jsonString(["ok": false, "error": "Unknown action: \(action). Use status|esc|halt|reset|check"]), true)
+      }
+    case "ade_egress_audit":
+      let audit = agulKernel.egressAudit()
+      return (audit.rawJson, !audit.ok)
     default:
       if ADEDevTools.readOnlyTools.contains(name), let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
       return ("Unknown tool: \(name)", true)
@@ -954,6 +1037,30 @@ public final class DualProtocolRouter: @unchecked Sendable {
       "inputSchema": [
         "type": "object",
         "properties": ["limit": ["type": "integer"]],
+      ],
+    ],
+    [
+      "name": "ade_interrupt_control",
+      "description": "Inspect or control the Pure-Alien hard-stop interrupt latch across all 13 ADE panes (double-Esc <= 800 ms, halt, confirmed reset, dispatch check).",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": ["type": "string", "description": "status | esc | halt | reset | check"],
+          "paneId": ["type": "string"],
+          "reason": ["type": "string"],
+          "confirmedSafe": ["type": "boolean"],
+          "plannerState": ["type": "string"],
+          "nowMs": ["type": "integer"],
+        ],
+        "required": ["action"],
+      ],
+    ],
+    [
+      "name": "ade_egress_audit",
+      "description": "Return full capability + data-egress manifest, validation status, runtime paths, and --caps none zero-egress proof.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [:] as [String: Any],
       ],
     ],
     ] + ADEDevTools.readOnlySchema

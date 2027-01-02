@@ -41,11 +41,59 @@ public struct AgulSandboxPlan: Sendable {
   public let reason: String
 }
 
+public struct AgulInterruptState: Sendable {
+  public let phase: String
+  public let firstEscMs: Int
+  public let haltFrame: Int
+  public let lastReason: String
+  public let haltPane: String
+  public let blockedCount: Int
+
+  public init(phase: String, firstEscMs: Int, haltFrame: Int, lastReason: String, haltPane: String, blockedCount: Int) {
+    self.phase = phase
+    self.firstEscMs = firstEscMs
+    self.haltFrame = haltFrame
+    self.lastReason = lastReason
+    self.haltPane = haltPane
+    self.blockedCount = blockedCount
+  }
+
+  public func toDictionary() -> [String: Any] {
+    [
+      "phase": phase,
+      "firstEscMs": firstEscMs,
+      "haltFrame": haltFrame,
+      "lastReason": lastReason,
+      "haltPane": haltPane,
+      "blockedCount": blockedCount,
+    ]
+  }
+}
+
+public struct AgulInterruptCheck: Sendable {
+  public let allowed: Bool
+  public let allPanesBlocked: Bool
+  public let state: AgulInterruptState
+}
+
+public struct AgulEgressAuditResult: Sendable {
+  public let ok: Bool
+  public let valid: Bool
+  public let rule: String
+  public let pluginCount: Int
+  public let zeroEgressCount: Int
+  public let proof: String
+  public let rawJson: String
+}
+
 /// Thread-safe client for the persistent Pure-Alien AGUL Desktop JSONL kernel
 /// (`alien-harness-desktop --serve-kernel`). Uses synchronous line I/O under NSLock
 /// so there is no readabilityHandler EOF spin-loop.
 public final class AgulDesktopKernel: @unchecked Sendable {
   private let lock = NSLock()
+  private let interruptLock = NSLock()
+  private var _interruptState = AgulInterruptState(phase: "armed", firstEscMs: -1, haltFrame: -1, lastReason: "armed", haltPane: "", blockedCount: 0)
+  private var _interruptFrame: Int = 0
   private var process: Process?
   private var stdinHandle: FileHandle?
   private var stdoutHandle: FileHandle?
@@ -514,5 +562,157 @@ public final class AgulDesktopKernel: @unchecked Sendable {
     let useLive = (rt.action == "send-live-goal" || rt.action == "send-live-prompt")
     let pl = planConnect(provider: provider, model: model, apiBase: apiBase, apiDialect: apiDialect, apiKeyEnv: apiKeyEnv, hasKey: useLive && hasKey, mode: "plan", workspace: workspace)
     return AgulProtocolPromptPlan(action: rt.action, message: rt.message, objective: rt.objective, liveLlmEnabled: pl.liveLlmEnabled, args: pl.args)
+  }
+
+  // MARK: - Interrupt Guard (H2) & Egress Audit (H3)
+
+  private static let knownAdePanes: Set<String> = [
+    "files", "chat", "diff", "approval", "palette", "codegraph",
+    "team", "terminal", "sessions", "action-cards", "deliverables",
+    "jobs", "plugins",
+  ]
+
+  private static func parseInterruptState(_ resp: [String: Any]) -> AgulInterruptState? {
+    guard let phase = resp["phase"] as? String,
+          let firstEscMs = resp["firstEscMs"] as? Int,
+          let haltFrame = resp["haltFrame"] as? Int,
+          let lastReason = resp["lastReason"] as? String,
+          let haltPane = resp["haltPane"] as? String,
+          let blockedCount = resp["blockedCount"] as? Int else {
+      return nil
+    }
+    return AgulInterruptState(
+      phase: phase,
+      firstEscMs: firstEscMs,
+      haltFrame: haltFrame,
+      lastReason: lastReason,
+      haltPane: haltPane,
+      blockedCount: blockedCount
+    )
+  }
+
+  private func igFields(_ op: String, state: AgulInterruptState, extra: [String: Any] = [:]) -> [String: Any] {
+    var payload = state.toDictionary()
+    payload["op"] = op
+    for (k, v) in extra { payload[k] = v }
+    return payload
+  }
+
+  private static func monotonicMs() -> Int {
+    Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+  }
+
+  public func interruptStatus() -> AgulInterruptState {
+    interruptLock.lock()
+    defer { interruptLock.unlock() }
+    return _interruptState
+  }
+
+  public func interruptEsc(paneId: String = "chat", nowMs: Int? = nil) -> AgulInterruptState {
+    interruptLock.lock()
+    defer { interruptLock.unlock() }
+    _interruptFrame += 1
+    let ts = nowMs ?? Self.monotonicMs()
+    let cur = _interruptState
+    if let resp = call(igFields("ig_on_esc", state: cur, extra: ["nowMs": ts, "frame": _interruptFrame, "paneId": paneId])),
+       let next = Self.parseInterruptState(resp) {
+      _interruptState = next
+      return next
+    }
+    // Fail-closed local fallback mirroring interrupt_guard.aln.
+    if cur.phase == "halted" { return cur }
+    if cur.phase == "esc-pending" {
+      let delta = ts - cur.firstEscMs
+      if delta >= 0 && delta <= 800 {
+        _interruptState = AgulInterruptState(phase: "halted", firstEscMs: cur.firstEscMs, haltFrame: _interruptFrame, lastReason: "double-esc", haltPane: paneId, blockedCount: cur.blockedCount)
+      } else {
+        _interruptState = AgulInterruptState(phase: "esc-pending", firstEscMs: ts, haltFrame: -1, lastReason: "esc-window-expired", haltPane: paneId, blockedCount: cur.blockedCount)
+      }
+    } else {
+      _interruptState = AgulInterruptState(phase: "esc-pending", firstEscMs: ts, haltFrame: -1, lastReason: "esc-pending", haltPane: paneId, blockedCount: cur.blockedCount)
+    }
+    return _interruptState
+  }
+
+  public func interruptHalt(paneId: String = "chat", reason: String = "explicit-halt") -> AgulInterruptState {
+    interruptLock.lock()
+    defer { interruptLock.unlock() }
+    _interruptFrame += 1
+    let cur = _interruptState
+    if let resp = call(igFields("ig_halt", state: cur, extra: ["frame": _interruptFrame, "paneId": paneId, "reason": reason])),
+       let next = Self.parseInterruptState(resp) {
+      _interruptState = next
+      return next
+    }
+    if cur.phase == "halted" { return cur }
+    let eff = reason.isEmpty ? "explicit-halt" : reason
+    _interruptState = AgulInterruptState(phase: "halted", firstEscMs: cur.firstEscMs, haltFrame: _interruptFrame, lastReason: eff, haltPane: paneId, blockedCount: cur.blockedCount)
+    return _interruptState
+  }
+
+  public func interruptReset(confirmedSafe: Bool) -> AgulInterruptState {
+    interruptLock.lock()
+    defer { interruptLock.unlock() }
+    let cur = _interruptState
+    if let resp = call(igFields("ig_reset", state: cur, extra: ["confirmedSafe": confirmedSafe])),
+       let next = Self.parseInterruptState(resp) {
+      _interruptState = next
+      return next
+    }
+    if confirmedSafe {
+      _interruptState = AgulInterruptState(phase: "armed", firstEscMs: -1, haltFrame: -1, lastReason: "armed", haltPane: "", blockedCount: 0)
+    }
+    return _interruptState
+  }
+
+  public func interruptCheck(paneId: String = "chat", plannerState: String = "idle", frame: Int? = nil) -> AgulInterruptCheck {
+    interruptLock.lock()
+    defer { interruptLock.unlock() }
+    let cur = _interruptState
+    let effFrame = frame ?? _interruptFrame
+    if let resp = call(igFields("ig_check", state: cur, extra: ["paneId": paneId, "plannerState": plannerState, "frame": effFrame])),
+       let allowed = resp["allowed"] as? Bool,
+       let allBlocked = resp["allPanesBlocked"] as? Bool,
+       let next = Self.parseInterruptState(resp) {
+      _interruptState = next
+      return AgulInterruptCheck(allowed: allowed, allPanesBlocked: allBlocked, state: next)
+    }
+    let halted = (cur.phase == "halted" || cur.haltFrame >= 0)
+    let allowed = !halted && Self.knownAdePanes.contains(paneId) && effFrame >= 0 && (cur.phase == "armed" || cur.phase == "esc-pending")
+    if !allowed {
+      _interruptState = AgulInterruptState(phase: cur.phase, firstEscMs: cur.firstEscMs, haltFrame: cur.haltFrame, lastReason: cur.lastReason, haltPane: cur.haltPane, blockedCount: cur.blockedCount + 1)
+    }
+    return AgulInterruptCheck(allowed: allowed, allPanesBlocked: halted, state: _interruptState)
+  }
+
+  public func egressAudit() -> AgulEgressAuditResult {
+    if let resp = call(["op": "egress_audit"]),
+       let valid = resp["valid"] as? Bool,
+       let rule = resp["rule"] as? String,
+       let pluginCount = resp["pluginCount"] as? Int,
+       let zeroCount = resp["zeroEgressCount"] as? Int,
+       let proof = resp["capsNoneZeroEgressProof"] as? String,
+       let data = try? JSONSerialization.data(withJSONObject: resp, options: [.sortedKeys, .withoutEscapingSlashes]),
+       let raw = String(data: data, encoding: .utf8) {
+      return AgulEgressAuditResult(
+        ok: valid,
+        valid: valid,
+        rule: rule,
+        pluginCount: pluginCount,
+        zeroEgressCount: zeroCount,
+        proof: proof,
+        rawJson: raw
+      )
+    }
+    let raw = "{\"ok\":false,\"valid\":false,\"rule\":\"egress-kernel-offline\",\"pluginCount\":0,\"zeroEgressCount\":0,\"capsNoneZeroEgressProof\":\"unavailable\"}"
+    return AgulEgressAuditResult(
+      ok: false,
+      valid: false,
+      rule: "egress-kernel-offline",
+      pluginCount: 0,
+      zeroEgressCount: 0,
+      proof: "unavailable",
+      rawJson: raw
+    )
   }
 }

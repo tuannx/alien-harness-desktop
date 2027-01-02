@@ -44,6 +44,8 @@ PLUGINS = [
     "automation_scheduler",
     "trajectory_review",
     "dev_gate",
+    "interrupt_guard",
+    "egress_manifest",
 ]
 
 AGUL_MODS = [
@@ -249,9 +251,48 @@ def check_pit_summary() -> None:
     missing = [p for p in PLUGINS if not (pit_dir / f"{p}.status").exists()]
     if missing:
         print(f"[INFO] pit summary markers not yet recorded for: {', '.join(missing)}")
-        print("[INFO] run `make pit` to verify >= 9000 bps on all 6 pure leaf plugins")
+        print(f"[INFO] run `make pit` to verify >= 9000 bps on all {len(PLUGINS)} pure leaf plugins")
     else:
         print(f"[PASS] all {len(PLUGINS)} pure leaf plugins passed alien-pit >= 9000 bps")
+
+
+def check_egress_manifest(root: Path = ROOT) -> None:
+    print("[gate] 6/6 zero-egress manifest audit (H3)")
+    doc_path = root / "docs/what-leaves-your-computer.md"
+    if not doc_path.exists():
+        fail("missing docs/what-leaves-your-computer.md")
+    manifest_path = root / "src/plugins/egress_manifest.aln"
+    if not manifest_path.exists():
+        fail("missing src/plugins/egress_manifest.aln")
+    text = manifest_path.read_text(encoding="utf-8")
+
+    # Parse every (leaf-entry "<id>" "<disclosure>") and (make-egressentry "<id>" "<caps>" "<class>" "<dst>" "<rt>" "<disc>")
+    leaf_re = re.compile(r'\(leaf-entry\s+"([^"]+)"\s+"([^"]*)"\)')
+    raw_re = re.compile(
+        r'\(make-egressentry\s+"([^"]+)"\s+"([^"]*)"\s+"([^"]*)"\s+"([^"]*)"\s+"([^"]*)"\s+"([^"]*)"\)'
+    )
+    entries: dict[str, tuple[str, str, str, str, str]] = {}
+    for pid, disc in leaf_re.findall(text):
+        entries[pid] = ("none", "none", "local-memory", "in-process", disc.strip())
+    for pid, caps, ecls, dst, rt, disc in raw_re.findall(text):
+        if pid in {"local-voice-asr", "acp-mcp-loopback", "opt-in-cloud-llm"}:
+            continue
+        entries[pid] = (caps.strip(), ecls.strip(), dst.strip(), rt.strip(), disc.strip())
+
+    disk_plugins = sorted(p.stem for p in (root / "src/plugins").glob("*.aln"))
+    if not disk_plugins:
+        fail("no plugins found in src/plugins/")
+    for pid in disk_plugins:
+        if pid not in entries:
+            fail(f"egress-missing: src/plugins/{pid}.aln has no entry in egress_manifest.aln")
+        caps, ecls, dst, rt, disc = entries[pid]
+        if not dst or not rt or not disc:
+            fail(f"egress-unknown: src/plugins/{pid}.aln has incomplete egress disclosure fields")
+        if caps != "none":
+            fail(f"egress-cap-mismatch: {pid} is --caps none leaf plugin but declares caps={caps}")
+        if ecls not in {"none", "local-only"}:
+            fail(f"egress-cap-mismatch: {pid} is --caps none but declares egress={ecls}")
+    print(f"[PASS] zero-egress manifest audit ({len(disk_plugins)}/{len(disk_plugins)} plugins verified)")
 
 
 def main() -> None:
@@ -260,6 +301,7 @@ def main() -> None:
     check_agul_spec()
     check_runtime_and_budgets()
     check_pit_summary()
+    check_egress_manifest()
     print("[PASS] agul-desktop-parity-verifier completed")
 
 

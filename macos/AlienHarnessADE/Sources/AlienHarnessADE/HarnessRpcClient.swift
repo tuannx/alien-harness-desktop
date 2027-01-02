@@ -243,6 +243,7 @@ public final class HarnessRpcClient {
   public var skillsDir: String = ""
   public var allowWebFetch: Bool = true
   public var invalidEventCount: Int = 0
+  public var interruptPhase: String = "armed"
   public var lastError: String = ""
   public var totalCostUsd: Double = 0.0
   public var totalInputTokens: Int = 0
@@ -640,7 +641,45 @@ public final class HarnessRpcClient {
     }
   }
 
+  public func handleEscapeKey(paneId: String = "chat", nowMs: Int? = nil) -> AgulInterruptState {
+    let st = agulKernel.interruptEsc(paneId: paneId, nowMs: nowMs)
+    interruptPhase = st.phase
+    if st.phase == "halted" {
+      busy = false
+      terminalLines.append("[interrupt] HALTED by double-Esc on pane=\(paneId) frame=\(st.haltFrame)")
+      messages.append(ADEChatMessage(role: "system", content: "Hard stop latched (double-Esc on `\(paneId)`). Action dispatch is blocked until explicitly reset."))
+    }
+    return st
+  }
+
+  public func haltExecution(paneId: String = "chat", reason: String = "explicit-halt") -> AgulInterruptState {
+    let st = agulKernel.interruptHalt(paneId: paneId, reason: reason)
+    interruptPhase = st.phase
+    busy = false
+    terminalLines.append("[interrupt] HALTED reason=\(st.lastReason) pane=\(paneId) frame=\(st.haltFrame)")
+    messages.append(ADEChatMessage(role: "system", content: "Hard stop latched (`\(st.lastReason)` on `\(paneId)`). Action dispatch is blocked until explicitly reset."))
+    return st
+  }
+
+  public func resetInterrupt(confirmedSafe: Bool) -> AgulInterruptState {
+    let st = agulKernel.interruptReset(confirmedSafe: confirmedSafe)
+    interruptPhase = st.phase
+    if st.phase == "armed" {
+      terminalLines.append("[interrupt] reset confirmed; guard armed")
+    }
+    return st
+  }
+
   public func sendCommand(type: String, extra: [String: Any] = [:]) {
+    if type == "prompt" || type == "compact" {
+      let check = agulKernel.interruptCheck(paneId: "chat", plannerState: busy ? "executing" : "idle")
+      interruptPhase = check.state.phase
+      if !check.allowed {
+        lastError = "Dispatch blocked by interrupt guard (\(check.state.lastReason))"
+        terminalLines.append("[interrupt] blocked command=\(type) phase=\(check.state.phase) blocked=\(check.state.blockedCount)")
+        return
+      }
+    }
     reqCounter += 1
     var payload: [String: Any] = ["id": String(reqCounter), "type": type]
     for (k, v) in extra { payload[k] = v }
@@ -658,6 +697,17 @@ public final class HarnessRpcClient {
   public func sendPrompt(_ text: String) {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    let check = agulKernel.interruptCheck(paneId: "chat", plannerState: busy ? "executing" : "idle")
+    interruptPhase = check.state.phase
+    if !check.allowed {
+      lastError = "Dispatch blocked by interrupt guard (\(check.state.lastReason))"
+      messages.append(ADEChatMessage(
+        role: "system",
+        content: "Dispatch blocked: interrupt guard is halted (\(check.state.lastReason)). Confirm safe and reset before sending new actions."
+      ))
+      terminalLines.append("[interrupt] blocked prompt phase=\(check.state.phase) blocked=\(check.state.blockedCount)")
+      return
+    }
     let masked = agulKernel.maskSecrets(trimmed)
     messages.append(ADEChatMessage(role: "user", content: masked))
     turnCount += 1

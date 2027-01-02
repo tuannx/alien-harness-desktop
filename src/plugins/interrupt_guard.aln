@@ -1,0 +1,130 @@
+;;; src/plugins/interrupt_guard.aln -- Pure-Alien (--strict-types --caps none) hard-stop
+;;; interrupt latch state machine across all 13 ADE panes.
+;;; Supports double-Esc within 800 ms, explicit halt, and explicit confirmed reset.
+
+(module interrupt_guard
+  (export
+    InterruptState make-interruptstate
+    interruptstate-phase interruptstate-first-esc-ms interruptstate-halt-frame
+    interruptstate-last-reason interruptstate-halt-pane interruptstate-blocked-count
+    double-esc-window-ms known-ade-panes valid-pane-p
+    make-armed-state interrupt-phase-str
+    interrupt-on-esc interrupt-tick interrupt-halt interrupt-reset
+    interrupt-record-block dispatch-allowed-p all-panes-blocked-p)
+
+  ;; Hard-stop latch state. phase is 'armed, 'esc-pending, or 'halted.
+  (struct InterruptState
+    (phase sym)
+    (first-esc-ms i64)
+    (halt-frame i64)
+    (last-reason str)
+    (halt-pane str)
+    (blocked-count i64))
+
+  ;; Maximum elapsed milliseconds allowed between two Esc presses to trigger halt.
+  (def double-esc-window-ms () -> i64
+    800)
+
+  ;; Canonical list of all 13 ADE pane IDs governed by the interrupt contract.
+  (def known-ade-panes () -> (list str)
+    (list "files" "chat" "diff" "approval" "palette" "codegraph"
+          "team" "terminal" "sessions" "action-cards" "deliverables"
+          "jobs" "plugins"))
+
+  ;; Return true when s matches an element in xs.
+  (def- member-str-p ((s str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal s (car xs)) t)
+      (t (member-str-p s (cdr xs)))))
+
+  ;; Return true when pane-id is one of the 13 declared ADE panes.
+  (def valid-pane-p ((pane-id str)) -> bool
+    (member-str-p pane-id (known-ade-panes)))
+
+  ;; Create a fresh armed interrupt latch state.
+  (def make-armed-state () -> InterruptState
+    (make-interruptstate 'armed -1 -1 "armed" "" 0))
+
+  ;; Convert latch phase symbol to a stable wire string.
+  (def interrupt-phase-str ((st InterruptState)) -> str
+    (let ((ph (interruptstate-phase st)))
+      (cond
+        ((eq ph 'halted) "halted")
+        ((eq ph 'esc-pending) "esc-pending")
+        ((eq ph 'armed) "armed")
+        (t "unknown"))))
+
+  ;; Process an Esc press at timestamp now-ms and frame index frame on pane-id.
+  ;; Two Esc presses within <= 800 ms latch the state to 'halted.
+  (def interrupt-on-esc
+      ((st InterruptState) (now-ms i64) (frame i64) (pane-id str)) -> InterruptState
+    (let ((ph (interruptstate-phase st))
+          (bc (interruptstate-blocked-count st)))
+      (cond
+        ((eq ph 'halted) st)
+        ((eq ph 'esc-pending)
+         (let ((delta (fx- now-ms (interruptstate-first-esc-ms st))))
+           (if (and (fx>= delta 0) (fx<= delta (double-esc-window-ms)))
+             (make-interruptstate 'halted (interruptstate-first-esc-ms st) frame
+                                  "double-esc" pane-id bc)
+             (make-interruptstate 'esc-pending now-ms -1
+                                  "esc-window-expired" pane-id bc))))
+        (t (make-interruptstate 'esc-pending now-ms -1 "esc-pending" pane-id bc)))))
+
+  ;; Advance clock; expire a stale 'esc-pending window back to 'armed.
+  ;; A 'halted latch never expires on tick.
+  (def interrupt-tick ((st InterruptState) (now-ms i64)) -> InterruptState
+    (if (and (eq (interruptstate-phase st) 'esc-pending)
+             (fx> (fx- now-ms (interruptstate-first-esc-ms st)) (double-esc-window-ms)))
+      (make-interruptstate 'armed -1 -1 "armed" "" (interruptstate-blocked-count st))
+      st))
+
+  ;; Explicitly latch the guard to 'halted. Preserves the first halt record.
+  (def interrupt-halt
+      ((st InterruptState) (frame i64) (pane-id str) (reason str)) -> InterruptState
+    (if (eq (interruptstate-phase st) 'halted)
+      st
+      (let ((eff-reason (if (fx= (len reason) 0) "explicit-halt" reason)))
+        (make-interruptstate 'halted (interruptstate-first-esc-ms st) frame
+                             eff-reason pane-id (interruptstate-blocked-count st)))))
+
+  ;; Clear the interrupt latch only when caller explicitly confirms safe.
+  (def interrupt-reset ((st InterruptState) (confirmed-safe bool)) -> InterruptState
+    (if confirmed-safe (make-armed-state) st))
+
+  ;; Increment the count of actions blocked by the latch.
+  (def interrupt-record-block ((st InterruptState)) -> InterruptState
+    (make-interruptstate (interruptstate-phase st)
+                         (interruptstate-first-esc-ms st)
+                         (interruptstate-halt-frame st)
+                         (interruptstate-last-reason st)
+                         (interruptstate-halt-pane st)
+                         (fx+ (interruptstate-blocked-count st) 1)))
+
+  ;; Return true iff an action may be dispatched on pane-id at current-frame.
+  ;; Fails closed on unknown panes, negative frames, or any halted/latched state,
+  ;; regardless of planner-state.
+  (def dispatch-allowed-p
+      ((st InterruptState) (pane-id str) (planner-state sym) (current-frame i64)) -> bool
+    (let ((ph (interruptstate-phase st))
+          (hf (interruptstate-halt-frame st)))
+      (cond
+        ((not (valid-pane-p pane-id)) nil)
+        ((or (eq ph 'halted) (fx>= hf 0)) nil)
+        ((fx< current-frame 0) nil)
+        ((or (eq ph 'armed) (eq ph 'esc-pending)) t)
+        (t nil))))
+
+  ;; Helper checking that every pane in panes is blocked for dispatch.
+  (def- all-blocked-loop
+      ((st InterruptState) (panes (list str)) (planner-state sym) (current-frame i64)) -> bool
+    (cond
+      ((null panes) t)
+      ((dispatch-allowed-p st (car panes) planner-state current-frame) nil)
+      (t (all-blocked-loop st (cdr panes) planner-state current-frame))))
+
+  ;; Return true iff dispatch-allowed-p is false across all 13 ADE panes.
+  (def all-panes-blocked-p
+      ((st InterruptState) (planner-state sym) (current-frame i64)) -> bool
+    (all-blocked-loop st (known-ade-panes) planner-state current-frame)))
