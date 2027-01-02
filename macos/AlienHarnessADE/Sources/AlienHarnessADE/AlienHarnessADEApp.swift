@@ -840,6 +840,12 @@ enum AlienHarnessADEntry {
       exit(rc)
     }
 
+    if args.contains("--smoke-rules-diag") {
+      let harness = explicitHarness ?? defaultHarness
+      let rc = MainActor.assumeIsolated { runSmokeRulesDiag(harnessPath: harness, workspace: workspace) }
+      exit(rc)
+    }
+
     if args.contains("--smoke-import") {
       let sem = DispatchSemaphore(value: 0)
       final class CodeBox: @unchecked Sendable { var code: Int32 = 1 }
@@ -1681,6 +1687,123 @@ enum AlienHarnessADEntry {
     return ok ? 0 : 1
   }
 
+  @MainActor
+  private static func runSmokeRulesDiag(harnessPath: String, workspace: String) -> Int32 {
+    let kernel = AgulDesktopKernel(workspacePath: workspace)
+    let router = DualProtocolRouter(
+      harnessPath: harnessPath,
+      workspacePath: workspace,
+      catalogProviders: ModelCatalogStore.builtinDefaults,
+      defaultProvider: "deepseek",
+      defaultModel: "deepseek-flash",
+      agulKernel: kernel
+    )
+
+    // 1. Glob matching + pathological backtracking guard + oversized input rejection.
+    let globOk = kernel.rulesGlob(pattern: "src/**/*.aln", path: "src/plugins/rule_engine.aln")
+      && !kernel.rulesGlob(pattern: "src/*.aln", path: "src/plugins/rule_engine.aln")
+      && !kernel.rulesGlob(pattern: "src/**/foo.aln", path: "src/xfoo.aln")
+      && kernel.rulesGlob(pattern: "src/?.aln", path: "src/a.aln")
+      && !kernel.rulesGlob(pattern: "src/?.aln", path: "src/ab.aln")
+      && !kernel.rulesGlob(pattern: "a*a*a*a*a*a*a*a*a*a*b", path: String(repeating: "a", count: 64))
+      && !kernel.rulesGlob(pattern: String(repeating: "a", count: 300), path: "a")
+      && !kernel.rulesGlob(pattern: "*", path: String(repeating: "a", count: 1100))
+
+    // 2. Nested precedence (Windsurf rule > memory, deeper Codex AGENTS.md > root, scoped > alwaysApply).
+    let customRules: [AgulRuleSpec] = [
+      AgulRuleSpec(id: "m1", source: "windsurf-memory", scopeGlob: "", alwaysApply: true, dirDepth: 5, body: "mem"),
+      AgulRuleSpec(id: "w1", source: "windsurf-rule", scopeGlob: "", alwaysApply: true, dirDepth: 0, body: "rule"),
+      AgulRuleSpec(id: "c0", source: "codex-agents", scopeGlob: "", alwaysApply: true, dirDepth: 0, body: "root"),
+      AgulRuleSpec(id: "c2", source: "codex-agents", scopeGlob: "", alwaysApply: true, dirDepth: 2, body: "nested"),
+      AgulRuleSpec(id: "ca", source: "cursor-mdc", scopeGlob: "", alwaysApply: true, dirDepth: 0, body: "always"),
+      AgulRuleSpec(id: "cs", source: "cursor-mdc", scopeGlob: "src/plugins/*.aln", alwaysApply: false, dirDepth: 0, body: "scoped"),
+      AgulRuleSpec(id: "cm", source: "cursor-mdc", scopeGlob: "macos/*.swift", alwaysApply: false, dirDepth: 0, body: "miss"),
+    ]
+    let resolved = kernel.rulesResolve(path: "src/plugins/rule_engine.aln", rules: customRules)
+    let ids = resolved.rules.compactMap { $0["id"] as? String }
+    let precedenceOk = resolved.ok && ids == ["c2", "w1", "cs", "ca", "c0", "m1"]
+
+    // 3. policyHash determinism, order invariance, tamper sensitivity, and MCP SSOT pinning.
+    let h1 = kernel.rulesPolicyHash(rules: customRules)
+    let h2 = kernel.rulesPolicyHash(rules: customRules.reversed())
+    var tampered = customRules
+    tampered[0] = AgulRuleSpec(id: "m1", source: "windsurf-memory", scopeGlob: "", alwaysApply: true, dirDepth: 5, body: "tampered")
+    let ht = kernel.rulesPolicyHash(rules: tampered)
+    let defHash = kernel.rulesPolicyHash()
+    let initOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+    let initInstr = ((parseJsonObj(initOut.responses.first ?? "")?["result"] as? [String: Any])?["instructions"] as? String) ?? ""
+    let gsOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_get_started\",\"arguments\":{\"format\":\"json\"}}}")
+    let gsText = ((parseJsonObj(gsOut.responses.first ?? "")?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    let gsObj = parseJsonObj(gsText)
+    let policyHashOk = h1.count == 16 && h1 == h2 && h1 != ht
+      && defHash.count == 16
+      && initInstr.contains("policyHash=\(defHash)")
+      && (gsObj?["policyHash"] as? String) == defHash
+
+    // 4. All 5 compiler formats + dedup + ranking (error > warning > note) + cap.
+    let sampleDiag = [
+      "Sources/App.swift:42:15: error: cannot convert 'Int'",
+      "Sources/App.swift:42:15: error: cannot convert 'Int'",
+      "src/x.aln:12:5: warning[W002]: unused var",
+      "src/app.ts(10,3): error TS2322: Type mismatch",
+      "./main.go:17:2: undefined: foo",
+      "src/main.rs:9:12: error[E0308]: mismatched types",
+      "src/main.rs:1:1: note: see docs",
+      "Compiling project...",
+    ].joined(separator: "\n")
+    let parsed = kernel.diagParse(tool: "auto", text: sampleDiag, maxCount: 20)
+    let toolsFound = Set(parsed.diagnostics.compactMap { $0["tool"] as? String })
+    let sevs = parsed.diagnostics.compactMap { $0["severity"] as? String }
+    let capped = kernel.diagParse(tool: "auto", text: sampleDiag, maxCount: 2)
+    let diagParseOk = parsed.ok
+      && parsed.count == 6
+      && toolsFound == Set(["swiftc", "alien", "tsc", "go", "rustc"])
+      && sevs.first == "error"
+      && sevs.last == "note"
+      && capped.count == 2
+
+    // 5. Self-repair state machine: done, continue, halt-stuck, halt-oscillation (A->B->A), halt-max-iters.
+    let dDone = kernel.diagRepairStep(iter: 0, maxIters: 3, lastSig: "", prevSig: "", errorSig: "")
+    let d1 = kernel.diagRepairStep(iter: 0, maxIters: 3, lastSig: "", prevSig: "", errorSig: "A")
+    let dStuck = kernel.diagRepairStep(iter: 1, maxIters: 3, lastSig: "A", prevSig: "", errorSig: "A")
+    let d2 = kernel.diagRepairStep(iter: 1, maxIters: 3, lastSig: "A", prevSig: "", errorSig: "B")
+    let dOsc = kernel.diagRepairStep(iter: 2, maxIters: 3, lastSig: "B", prevSig: "A", errorSig: "A")
+    let dMax = kernel.diagRepairStep(iter: 3, maxIters: 3, lastSig: "C", prevSig: "B", errorSig: "D")
+    let repairOk = dDone.action == "done"
+      && d1.action == "continue"
+      && dStuck.action == "halt-stuck"
+      && d2.action == "continue"
+      && dOsc.action == "halt-oscillation"
+      && dMax.action == "halt-max-iters"
+
+    // 6. MCP tools ade_resolve_rules & ade_diag_repair exposed and callable.
+    let mcpToolsOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}").responses.first ?? ""
+    let mcpRulesOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_resolve_rules\",\"arguments\":{\"path\":\"src/plugins/rule_engine.aln\"}}}")
+    let mcpDiagOut = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_diag_repair\",\"arguments\":{\"iter\":2,\"maxIters\":3,\"lastSig\":\"B\",\"prevSig\":\"A\",\"errorSig\":\"A\"}}}")
+    let mcpOk = mcpToolsOut.contains("ade_resolve_rules")
+      && mcpToolsOut.contains("ade_diag_repair")
+      && (mcpRulesOut.responses.first?.contains(defHash) == true)
+      && (mcpDiagOut.responses.first?.contains("halt-oscillation") == true)
+
+    let ok = kernel.isPureAlienActive && globOk && precedenceOk && policyHashOk && diagParseOk && repairOk && mcpOk
+    let summary: [String: Any] = [
+      "ok": ok,
+      "agulPureAlienKernel": kernel.isPureAlienActive,
+      "globOk": globOk,
+      "precedenceOk": precedenceOk,
+      "policyHashOk": policyHashOk,
+      "policyHash": defHash,
+      "diagParseOk": diagParseOk,
+      "repairOk": repairOk,
+      "mcpOk": mcpOk,
+    ]
+    if let d = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
+       let s = String(data: d, encoding: .utf8) {
+      print(s)
+    }
+    return ok ? 0 : 1
+  }
+
   private static func isSortedDesc(_ items: [ImportedSession]) -> Bool {
     guard items.count >= 2 else { return true }
     for i in 0..<(items.count - 1) {
@@ -1801,6 +1924,7 @@ enum AlienHarnessADEntry {
       && (mcpDeciderDeny.responses.first?.contains("\"isError\":true") == true)
       && (mcpDeciderHook.responses.first?.contains("PreToolUse") == true)
       && (mcpDeciderHook.responses.first?.contains("\\\"block\\\":false") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":19") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)

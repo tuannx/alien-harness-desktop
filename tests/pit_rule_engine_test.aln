@@ -1,0 +1,150 @@
+;;; tests/pit_rule_engine_test.aln -- Mutation-hardened tests for rule_engine.aln.
+
+(import rule_engine :as re)
+
+;; Assert condition ok, printing msg on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two integers are equal.
+(def- assert-int ((got i64) (want i64) (msg str)) -> bool !io
+  (assert-true (fx= got want) (cat msg ": got=" (str got) " want=" (str want))))
+
+;; Assert two strings are equal.
+(def- assert-str ((got str) (want str) (msg str)) -> bool !io
+  (assert-true (equal got want) (cat msg ": got=" got " want=" want)))
+
+;; Test glob matcher for exact paths, '*', '**', '**/', '?', length guards, and backtracking safety.
+(def- test-glob-matcher () -> bool !io
+  (let ((exact-pat (strbuf-to-str (fill-bytes 256 97 (strbuf-new 256))))
+        (exact-path (strbuf-to-str (fill-bytes 1024 97 (strbuf-new 1024))))
+        (over-pat (strbuf-to-str (fill-bytes 257 97 (strbuf-new 257))))
+        (over-path (strbuf-to-str (fill-bytes 1025 97 (strbuf-new 1025)))))
+    (and (assert-int (re/max-glob-pattern-len) 256 "max pat len")
+         (assert-int (re/max-glob-path-len) 1024 "max path len")
+         (assert-str (re/normalize-rel-path "././src\\foo.aln") "src/foo.aln" "normalize path")
+         (assert-str (re/normalize-rel-path "./") "" "normalize bare dot slash")
+         (assert-true (re/glob-match-p "src/a.aln" "src/a.aln") "exact match")
+         (assert-true (re/glob-match-p "./src\\a.aln" "src/a.aln") "normalized exact match")
+         (assert-true (not (re/glob-match-p "src/a.aln" "src/b.aln")) "exact mismatch")
+         (assert-true (re/glob-match-p "src/*.aln" "src/foo.aln") "single star match")
+         (assert-true (not (re/glob-match-p "src/*.aln" "src/sub/foo.aln")) "single star no slash")
+         (assert-true (re/glob-match-p "src/*.aln" "src/.aln") "single star empty")
+         (assert-true (re/glob-match-p "src/**/*.aln" "src/foo.aln") "doublestar zero dirs")
+         (assert-true (re/glob-match-p "src/**/*.aln" "src/a/foo.aln") "doublestar one dir")
+         (assert-true (re/glob-match-p "src/**/*.aln" "src/a/b/foo.aln") "doublestar multi dirs")
+         (assert-true (re/glob-match-p "src/**/*.aln" "src/xfoo.aln") "doublestar zero dirs star")
+         (assert-true (not (re/glob-match-p "src/**/foo.aln" "src/xfoo.aln")) "doublestar segment boundary")
+         (assert-true (not (re/glob-match-p "src/**/foo.aln" "src/a/xfoo.aln")) "doublestar nested boundary")
+         (assert-true (re/glob-match-p "src/**/x*.aln" "src/a/b/xy.aln") "doublestar then star")
+         (assert-true (re/glob-match-p "src/**" "src/a/b/c.swift") "trailing doublestar")
+         (assert-true (re/glob-match-p "a/**" "a/") "trailing doublestar on slash")
+         (assert-true (re/glob-match-p "a/*" "a/") "trailing star on slash")
+         (assert-true (re/glob-match-p "a/**/" "a/") "trailing doublestar slash empty")
+         (assert-true (not (re/glob-match-p "src/**/" "src/a")) "trailing doublestar slash miss")
+         (assert-true (re/glob-match-p "**" "a/b/c.txt") "bare doublestar")
+         (assert-true (re/glob-match-p "src/?.aln" "src/x.aln") "question match")
+         (assert-true (not (re/glob-match-p "src/?.aln" "src/xy.aln")) "question single char")
+         (assert-true (not (re/glob-match-p "src/?.aln" "src/.aln")) "question no empty")
+         (assert-true (not (re/glob-match-p "a?b" "a/b")) "question no slash")
+         (assert-true (re/glob-match-p "src/a*" "src/a") "trailing star empty")
+         (assert-true (not (re/glob-match-p "a*b" "a/x/b")) "star stops at slash")
+         (assert-true (not (re/glob-match-p "" "a.aln")) "empty pattern rejected")
+         (assert-true (not (re/glob-match-p "./" "a.aln")) "bare dot-slash pattern rejected")
+         (assert-true (re/glob-match-p exact-pat exact-pat) "exact 256 pattern accepted")
+         (assert-true (re/glob-match-p "*" (strbuf-to-str (fill-bytes 1024 97 (strbuf-new 1024))))
+                      "exact 1024 path accepted")
+         (assert-true (re/glob-match-p "**" exact-path) "exact 1024 path doublestar")
+         (assert-true (not (re/glob-match-p over-pat "a")) "oversized pattern rejected")
+         (assert-true (not (re/glob-match-p "*" over-path)) "oversized path rejected")
+         ;; Pathological backtracking input must terminate immediately with nil.
+         (assert-true (not (re/glob-match-p "a*a*a*a*a*a*a*a*a*a*b"
+                                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+                      "no backtracking blowup")
+         (assert-true (re/glob-match-p "a**a**a**b" "aaaxxxaayyyb") "double star match")
+         (assert-true (not (re/glob-match-p "a**a**a**b" "aaaxxxaayyyc")) "double star miss"))))
+
+;; Fill a strbuf with n copies of byte b.
+(def- fill-bytes ((n i64) (b i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= n 0)
+    sb
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb b)))
+      (fill-bytes (fx- n 1) b s1))))
+
+;; Test precedence ordering across Windsurf rule/memory, Codex depth, Cursor scoped vs alwaysApply.
+(def- test-precedence () -> bool !io
+  (let* ((mem (re/make-rulespec "m1" 'windsurf-memory "" t 5 "deep memory"))
+         (ws-rule (re/make-rulespec "w1" 'windsurf-rule "" t 0 "root rule"))
+         (codex-0 (re/make-rulespec "c0" 'codex-agents "" t 0 "root agents"))
+         (codex-2 (re/make-rulespec "c2" 'codex-agents "" t 2 "nested agents"))
+         (cursor-always (re/make-rulespec "ca" 'cursor-mdc "" t 0 "always"))
+         (cursor-scoped (re/make-rulespec "cs" 'cursor-mdc "src/plugins/*.aln" nil 0 "scoped"))
+         (cursor-miss (re/make-rulespec "cm" 'cursor-mdc "macos/*.swift" nil 0 "miss"))
+         (neg-depth (re/make-rulespec "nd" 'builtin "" t -3 "neg"))
+         (huge-depth (re/make-rulespec "hd" 'builtin "" t 5000 "huge"))
+         (tie-a (re/make-rulespec "a-id" 'builtin "" t 0 "a"))
+         (tie-b (re/make-rulespec "b-id" 'builtin "" t 0 "b"))
+         (tie-aa (re/make-rulespec "aa" 'builtin "" t 0 "aa"))
+         (tie-ab (re/make-rulespec "ab" 'builtin "" t 0 "ab"))
+         (tie-p (re/make-rulespec "a" 'builtin "" t 0 "short"))
+         (def-unrel (re/resolve-rules (re/default-rules) "unrelated.txt"))
+         (def-aln (re/resolve-rules (re/default-rules) "src/plugins/x.aln"))
+         (resolved (re/resolve-rules (list mem codex-0 cursor-always cursor-miss ws-rule codex-2 cursor-scoped)
+                                     "src/plugins/foo.aln")))
+    (and (assert-int (re/rule-source-rank 'windsurf-rule) 40 "ws rule rank")
+         (assert-int (re/rule-source-rank 'cursor-mdc) 30 "cursor rank")
+         (assert-int (re/rule-source-rank 'codex-agents) 20 "codex rank")
+         (assert-int (re/rule-source-rank 'builtin) 10 "builtin rank")
+         (assert-int (re/rule-source-rank 'windsurf-memory) 0 "memory rank")
+         (assert-int (re/rule-priority-score neg-depth) 10010 "neg depth clamped")
+         (assert-int (re/rule-priority-score huge-depth) 110010 "huge depth clamped")
+         (assert-true (re/rule-outranks-p ws-rule mem) "windsurf rule beats deep memory")
+         (assert-true (not (re/rule-outranks-p mem ws-rule)) "memory loses to rule")
+         (assert-true (re/rule-outranks-p codex-2 codex-0) "deeper AGENTS.md wins")
+         (assert-true (re/rule-outranks-p cursor-scoped cursor-always) "scoped beats alwaysApply")
+         (assert-true (re/rule-outranks-p tie-a tie-b) "id tie-breaker ascending")
+         (assert-true (not (re/rule-outranks-p tie-b tie-a)) "id tie-breaker reverse")
+         (assert-true (not (re/rule-outranks-p tie-a tie-a)) "id equal not outrank")
+         (assert-true (re/rule-outranks-p tie-p tie-aa) "shorter prefix wins")
+         (assert-true (not (re/rule-outranks-p tie-aa tie-p)) "longer prefix loses")
+         (assert-true (re/rule-outranks-p tie-aa tie-ab) "second byte tie-breaker asc")
+         (assert-true (not (re/rule-outranks-p tie-ab tie-aa)) "second byte tie-breaker desc")
+         (assert-int (len def-unrel) 4 "default 4 always-apply rules")
+         (assert-int (len def-aln) 5 "default 5 rules on aln")
+         (assert-true (re/rule-applies-p cursor-always "any/path.txt") "always applies")
+         (assert-true (re/rule-applies-p cursor-scoped "src/plugins/x.aln") "scoped matches")
+         (assert-true (not (re/rule-applies-p cursor-miss "src/plugins/x.aln")) "scoped misses")
+         (assert-int (len resolved) 6 "6 matching rules")
+         (assert-str (re/rulespec-id (at resolved 0)) "c2" "order 0 deeper codex")
+         (assert-str (re/rulespec-id (at resolved 1)) "w1" "order 1 ws rule")
+         (assert-str (re/rulespec-id (at resolved 2)) "cs" "order 2 scoped cursor")
+         (assert-str (re/rulespec-id (at resolved 3)) "ca" "order 3 always cursor")
+         (assert-str (re/rulespec-id (at resolved 4)) "c0" "order 4 root codex")
+         (assert-str (re/rulespec-id (at resolved 5)) "m1" "order 5 ws memory"))))
+
+;; Test standard 64-bit FNV-1a vectors, order invariance, and tamper sensitivity.
+(def- test-policy-hash () -> bool !io
+  (let* ((r1 (re/make-rulespec "r1" 'builtin "" t 0 "alpha"))
+         (r2 (re/make-rulespec "r2" 'cursor-mdc "src/*.aln" nil 1 "beta"))
+         (r2-always (re/make-rulespec "r2" 'cursor-mdc "src/*.aln" t 1 "beta"))
+         (r2-tampered (re/make-rulespec "r2" 'cursor-mdc "src/*.aln" nil 1 "gamma"))
+         (h12 (re/policy-hash (list r1 r2)))
+         (h21 (re/policy-hash (list r2 r1)))
+         (ha (re/policy-hash (list r1 r2-always)))
+         (ht (re/policy-hash (list r1 r2-tampered)))
+         (hd (re/default-policy-hash)))
+    (and (assert-str (re/fnv1a-64-hex "") "cbf29ce484222325" "fnv64 empty")
+         (assert-str (re/fnv1a-64-hex "a") "af63dc4c8601ec8c" "fnv64 a")
+         (assert-str (re/fnv1a-64-hex "foobar") "85944171f73967e8" "fnv64 foobar")
+         (assert-int (len h12) 16 "hash len 16")
+         (assert-str h12 h21 "policy hash independent of input order")
+         (assert-true (not (equal h12 ha)) "always-apply changes policy hash")
+         (assert-true (not (equal h12 ht)) "tamper changes policy hash")
+         (assert-int (len hd) 16 "default hash len 16")
+         (assert-str hd (re/policy-hash (re/default-rules)) "default hash matches default-rules"))))
+
+;; Run all rule_engine tests.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-glob-matcher) (test-precedence) (test-policy-hash))
+    (progn (print "[PASS] rule_engine") 0)
+    1))

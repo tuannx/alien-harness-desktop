@@ -1,0 +1,355 @@
+;;; src/plugins/diag_repair.aln -- Pure-Alien (--strict-types --caps none) compiler
+;;; diagnostic parser, deduplicator/ranker, and bounded self-repair loop state machine.
+
+(module diag_repair
+  (export
+    Diagnostic make-diagnostic diagnostic-tool diagnostic-file diagnostic-line diagnostic-col
+    diagnostic-severity diagnostic-code diagnostic-message
+    RepairState make-repairstate repairstate-iter repairstate-max-iters
+    repairstate-last-sig repairstate-prev-sig
+    RepairDecision make-repairdecision repairdecision-action
+    repairdecision-next-state repairdecision-reason
+    parse-diagnostic-line parse-diagnostics
+    severity-rank diag-equal-p normalize-diagnostics
+    diagnostics-signature make-initial-repair-state repair-decision repair-step)
+
+  ;; Structured compiler or analyzer diagnostic record.
+  (struct Diagnostic
+    (tool sym)
+    (file str)
+    (line i64)
+    (col i64)
+    (severity sym)
+    (code str)
+    (message str))
+
+  ;; Bounded self-repair loop state tracking iteration cap, stuck repeats, and A->B->A oscillation.
+  (struct RepairState
+    (iter i64)
+    (max-iters i64)
+    (last-sig str)
+    (prev-sig str))
+
+  ;; State machine transition returned by repair-decision / repair-step.
+  (struct RepairDecision
+    (action sym)
+    (next-state RepairState)
+    (reason str))
+
+  ;; Return true if byte b is ASCII whitespace.
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Find first non-whitespace index from i.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-left-idx s (fx+ i 1) n) i))
+
+  ;; Find exclusive end index after last non-whitespace byte ending at hi.
+  (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1)))) (trim-right-idx s lo (fx- hi 1)) hi))
+
+  ;; Trim ASCII whitespace from both ends of s.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s lo n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Return true when byte b is ASCII digit [0-9].
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Parse non-negative decimal digits starting at i (max 9 digits to prevent fixnum overflow).
+  (def- parse-uint-loop
+      ((s str) (i i64) (n i64) (acc i64) (seen bool) (digits i64)) -> (pair i64 i64)
+    (if (and (fx< i n) (digit-p (byte s i)))
+      (if (fx>= digits 9)
+        (cons 0 -1)
+        (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) t (fx+ digits 1)))
+      (cons acc (if seen i -1))))
+
+  ;; Find first index >= i matching byte ch, or -1 if absent.
+  (def- find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) ch) i)
+      (t (find-byte s ch (fx+ i 1) n))))
+
+  ;; Return true if s ends with suffix suf.
+  (def- ends-with-p ((s str) (suf str)) -> bool
+    (let ((sn (len s))
+          (pn (len suf)))
+      (and (fx>= sn pn) (equal (sub s (fx- sn pn) sn) suf))))
+
+  ;; Return true if s starts with prefix pfx.
+  (def- starts-with-p ((s str) (pfx str)) -> bool
+    (let ((sn (len s))
+          (pn (len pfx)))
+      (and (fx>= sn pn) (equal (sub s 0 pn) pfx))))
+
+  ;; Infer compiler tool from explicit hint or file extension.
+  (def- infer-tool ((hint sym) (file str)) -> sym
+    (cond
+      ((not (eq hint 'auto)) hint)
+      ((ends-with-p file ".swift") 'swiftc)
+      ((ends-with-p file ".aln") 'alien)
+      ((or (ends-with-p file ".ts") (ends-with-p file ".tsx") (ends-with-p file ".js")) 'tsc)
+      ((ends-with-p file ".go") 'go)
+      ((ends-with-p file ".rs") 'rustc)
+      (t 'unknown)))
+
+  ;; Map severity keyword string to symbol, or 'none if unrecognized.
+  (def- parse-sev-sym ((w str)) -> sym
+    (cond
+      ((equal w "error") 'error)
+      ((equal w "warning") 'warning)
+      ((equal w "note") 'note)
+      (t 'none)))
+
+  ;; Parse severity prefix from tail (e.g. "error[E0308]: msg", "error TS2322: msg", "warning: msg").
+  ;; Returns (list sev code message) as a Diagnostic with empty location fields.
+  (def- parse-sev-and-msg ((tail str) (default-sev sym)) -> Diagnostic
+    (let* ((t0 (trim-ws tail))
+           (colon (find-byte t0 58 0 (len t0))))
+      (if (fx< colon 0)
+        (make-diagnostic 'unknown "" 0 0 default-sev "" t0)
+        (let* ((head (trim-ws (sub t0 0 colon)))
+               (msg (trim-ws (sub t0 (fx+ colon 1) (len t0))))
+               (lb (find-byte head 91 0 (len head)))
+               (rb (find-byte head 93 0 (len head)))
+               (sp (find-byte head 32 0 (len head))))
+          (cond
+            ((and (fx> lb 0) (fx> rb lb))
+             (let ((sev (parse-sev-sym (sub head 0 lb))))
+               (if (eq sev 'none)
+                 (make-diagnostic 'unknown "" 0 0 default-sev "" t0)
+                 (make-diagnostic 'unknown "" 0 0 sev (sub head (fx+ lb 1) rb) msg))))
+            ((fx> sp 0)
+             (let ((sev (parse-sev-sym (sub head 0 sp))))
+               (if (eq sev 'none)
+                 (make-diagnostic 'unknown "" 0 0 default-sev "" t0)
+                 (make-diagnostic 'unknown "" 0 0 sev (trim-ws (sub head (fx+ sp 1) (len head))) msg))))
+            (t
+             (let ((sev (parse-sev-sym head)))
+               (if (eq sev 'none)
+                 (make-diagnostic 'unknown "" 0 0 default-sev "" t0)
+                 (make-diagnostic 'unknown "" 0 0 sev "" msg)))))))))
+
+  ;; Parse TypeScript tsc format: "file(line,col): error TS2322: message".
+  (def- parse-tsc-line ((hint sym) (line-s str)) -> (list Diagnostic)
+    (let* ((n (len line-s))
+           (lp (find-byte line-s 40 0 n)))
+      (if (fx<= lp 0)
+        nil
+        (let* ((ln-res (parse-uint-loop line-s (fx+ lp 1) n 0 nil 0))
+               (ln-val (car ln-res))
+               (after-ln (cdr ln-res)))
+          (if (or (fx< after-ln 0) (fx>= after-ln n) (not (fx= (byte line-s after-ln) 44)))
+            nil
+            (let* ((col-res (parse-uint-loop line-s (fx+ after-ln 1) n 0 nil 0))
+                   (col-val (car col-res))
+                   (after-col (cdr col-res)))
+              (if (or (fx< after-col 0)
+                      (fx>= (fx+ after-col 1) n)
+                      (not (fx= (byte line-s after-col) 41))
+                      (not (fx= (byte line-s (fx+ after-col 1)) 58)))
+                nil
+                (let* ((file (trim-ws (sub line-s 0 lp)))
+                       (tail (sub line-s (fx+ after-col 2) n))
+                       (sm (parse-sev-and-msg tail 'error))
+                       (tool (if (eq hint 'auto) 'tsc hint)))
+                  (list (make-diagnostic tool file ln-val col-val
+                                         (diagnostic-severity sm) (diagnostic-code sm) (diagnostic-message sm)))))))))))
+
+  ;; Parse colon-separated format: "file:line:col: [sev[code]:] message" (swiftc, alien, go, rustc).
+  (def- parse-colon-line ((hint sym) (line-s str)) -> (list Diagnostic)
+    (let* ((n (len line-s))
+           (c1 (find-byte line-s 58 0 n)))
+      (if (fx<= c1 0)
+        nil
+        (let* ((ln-res (parse-uint-loop line-s (fx+ c1 1) n 0 nil 0))
+               (ln-val (car ln-res))
+               (after-ln (cdr ln-res)))
+          (if (or (fx< after-ln 0) (fx>= after-ln n) (not (fx= (byte line-s after-ln) 58)))
+            nil
+            (let* ((col-res (parse-uint-loop line-s (fx+ after-ln 1) n 0 nil 0))
+                   (col-val (car col-res))
+                   (after-col (cdr col-res))
+                   (has-col (and (fx>= after-col 0)
+                                 (fx< after-col n)
+                                 (fx= (byte line-s after-col) 58)))
+                   (file (trim-ws (sub line-s 0 c1)))
+                   (real-col (if has-col col-val 0))
+                   (tail-start (if has-col (fx+ after-col 1) (fx+ after-ln 1)))
+                   (tail (sub line-s tail-start n))
+                   (sm (parse-sev-and-msg tail 'error))
+                   (tool (infer-tool hint file)))
+              (list (make-diagnostic tool file ln-val real-col
+                                     (diagnostic-severity sm) (diagnostic-code sm) (diagnostic-message sm)))))))))
+
+  ;; Parse rustc standalone header line: "error[E0308]: message" / "warning: message".
+  (def- parse-header-line ((hint sym) (line-s str)) -> (list Diagnostic)
+    (cond
+      ((or (starts-with-p line-s "error[")
+           (starts-with-p line-s "error:")
+           (starts-with-p line-s "warning[")
+           (starts-with-p line-s "warning:")
+           (starts-with-p line-s "note[")
+           (starts-with-p line-s "note:"))
+       (let* ((sm (parse-sev-and-msg line-s 'error))
+              (tool (if (eq hint 'auto) 'rustc hint)))
+         (list (make-diagnostic tool "" 0 0
+                                (diagnostic-severity sm) (diagnostic-code sm) (diagnostic-message sm)))))
+      (t nil)))
+
+  ;; Parse one compiler output line into a singleton list of Diagnostic, or nil if not a diagnostic.
+  (def parse-diagnostic-line ((tool-hint sym) (raw str)) -> (list Diagnostic)
+    (let ((s (trim-ws raw)))
+      (if (fx= (len s) 0)
+        nil
+        (let ((tsc (parse-tsc-line tool-hint s)))
+          (if (not (null tsc))
+            tsc
+            (let ((hdr (parse-header-line tool-hint s)))
+              (if (not (null hdr))
+                hdr
+                (parse-colon-line tool-hint s))))))))
+
+  ;; Split multi-line string s on LF (byte 10).
+  (def- split-lines-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+      ((fx= (byte s i) 10) (split-lines-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+      (t (split-lines-loop s (fx+ i 1) start n acc))))
+
+  ;; Parse all diagnostic lines from multi-line compiler output.
+  (def- parse-lines-loop ((hint sym) (lines (list str)) (acc (list Diagnostic))) -> (list Diagnostic)
+    (if (null lines)
+      (reverse acc)
+      (let ((d (parse-diagnostic-line hint (car lines))))
+        (if (null d)
+          (parse-lines-loop hint (cdr lines) acc)
+          (parse-lines-loop hint (cdr lines) (cons (car d) acc))))))
+
+  ;; Parse all recognized diagnostics in multi-line compiler output.
+  (def parse-diagnostics ((tool-hint sym) (text str)) -> (list Diagnostic)
+    (parse-lines-loop tool-hint (split-lines-loop text 0 0 (len text) nil) nil))
+
+  ;; Numeric rank for diagnostic severity (error > warning > note).
+  (def severity-rank ((sev sym)) -> i64
+    (cond
+      ((eq sev 'error) 3)
+      ((eq sev 'warning) 2)
+      (t 1)))
+
+  ;; Return true when two diagnostics are identical across all fields.
+  (def diag-equal-p ((a Diagnostic) (b Diagnostic)) -> bool
+    (and (eq (diagnostic-tool a) (diagnostic-tool b))
+         (equal (diagnostic-file a) (diagnostic-file b))
+         (fx= (diagnostic-line a) (diagnostic-line b))
+         (fx= (diagnostic-col a) (diagnostic-col b))
+         (eq (diagnostic-severity a) (diagnostic-severity b))
+         (equal (diagnostic-code a) (diagnostic-code b))
+         (equal (diagnostic-message a) (diagnostic-message b))))
+
+  ;; Return true when string a is lexicographically less than string b.
+  (def- str-lt-loop ((a str) (an i64) (b str) (bn i64) (i i64)) -> bool
+    (cond
+      ((and (fx>= i an) (fx>= i bn)) nil)
+      ((fx>= i an) t)
+      ((fx>= i bn) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a an b bn (fx+ i 1)))))
+
+  ;; Return true when diagnostic a ranks strictly before diagnostic b.
+  (def- diag-before-p ((a Diagnostic) (b Diagnostic)) -> bool
+    (let ((ra (severity-rank (diagnostic-severity a)))
+          (rb (severity-rank (diagnostic-severity b))))
+      (cond
+        ((fx> ra rb) t)
+        ((fx< ra rb) nil)
+        (t
+         (let ((fa (diagnostic-file a))
+               (fb (diagnostic-file b)))
+           (cond
+             ((str-lt-loop fa (len fa) fb (len fb) 0) t)
+             ((not (equal fa fb)) nil)
+             ((fx< (diagnostic-line a) (diagnostic-line b)) t)
+             ((fx> (diagnostic-line a) (diagnostic-line b)) nil)
+             ((fx< (diagnostic-col a) (diagnostic-col b)) t)
+             ((fx> (diagnostic-col a) (diagnostic-col b)) nil)
+             (t (let ((ca (diagnostic-code a))
+                      (cb (diagnostic-code b)))
+                  (str-lt-loop ca (len ca) cb (len cb) 0)))))))))
+
+  ;; Insert diagnostic d into a sorted list without duplicates.
+  (def- insert-diag ((d Diagnostic) (xs (list Diagnostic))) -> (list Diagnostic)
+    (cond
+      ((null xs) (list d))
+      ((diag-equal-p d (car xs)) xs)
+      ((diag-before-p d (car xs)) (cons d xs))
+      (t (cons (car xs) (insert-diag d (cdr xs))))))
+
+  ;; Deduplicate and sort diagnostics (errors > warnings > notes, then location).
+  (def- sort-dedup-loop ((xs (list Diagnostic)) (acc (list Diagnostic))) -> (list Diagnostic)
+    (if (null xs)
+      acc
+      (sort-dedup-loop (cdr xs) (insert-diag (car xs) acc))))
+
+  ;; Return at most k elements from xs.
+  (def- take-diags ((xs (list Diagnostic)) (k i64)) -> (list Diagnostic)
+    (if (or (null xs) (fx<= k 0))
+      nil
+      (cons (car xs) (take-diags (cdr xs) (fx- k 1)))))
+
+  ;; Deduplicate identical diagnostics, rank error > warning > note, and cap output count.
+  (def normalize-diagnostics ((diags (list Diagnostic)) (max-count i64)) -> (list Diagnostic)
+    (take-diags (sort-dedup-loop diags nil) max-count))
+
+  ;; Serialize error-severity diagnostics into a canonical signature string.
+  (def- sig-loop ((xs (list Diagnostic)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let ((d (car xs)))
+        (if (eq (diagnostic-severity d) 'error)
+          (let ((part (cat (str (diagnostic-tool d)) ":"
+                           (diagnostic-file d) ":"
+                           (str (diagnostic-line d)) ":"
+                           (diagnostic-code d) ":"
+                           (diagnostic-message d) "|")))
+            (sig-loop (cdr xs) (strbuf-push-str! sb part)))
+          (sig-loop (cdr xs) sb)))))
+
+  ;; Compute canonical signature of error diagnostics (empty string when zero errors).
+  (def diagnostics-signature ((diags (list Diagnostic))) -> str
+    (sig-loop (sort-dedup-loop diags nil) (strbuf-new 256)))
+
+  ;; Construct an initial RepairState enforcing max-iters (clamped >= 0).
+  (def make-initial-repair-state ((max-iters i64)) -> RepairState
+    (make-repairstate 0 (if (fx< max-iters 0) 0 max-iters) "" ""))
+
+  ;; Bounded self-repair state machine enforcing done, max-iters, stuck repeat, and A->B->A oscillation.
+  (def repair-decision ((st RepairState) (error-sig str)) -> RepairDecision
+    (let ((sig (trim-ws error-sig))
+          (it (repairstate-iter st))
+          (mx (repairstate-max-iters st))
+          (last (repairstate-last-sig st))
+          (prev (repairstate-prev-sig st)))
+      (cond
+        ((fx= (len sig) 0)
+         (make-repairdecision 'done st "no errors remaining"))
+        ((fx>= it mx)
+         (make-repairdecision 'halt-max-iters st "max repair iterations reached"))
+        ((equal sig last)
+         (make-repairdecision 'halt-stuck st "same error repeated"))
+        ((equal sig prev)
+         (make-repairdecision 'halt-oscillation st "oscillation A->B->A detected"))
+        (t
+         (make-repairdecision 'continue
+                              (make-repairstate (fx+ it 1) mx sig last)
+                              "proceed with repair iteration")))))
+
+  ;; Convenience transition computing error signature directly from structured diagnostics.
+  (def repair-step ((st RepairState) (diags (list Diagnostic))) -> RepairDecision
+    (repair-decision st (diagnostics-signature diags))))

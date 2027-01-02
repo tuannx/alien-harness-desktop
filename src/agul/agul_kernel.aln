@@ -19,6 +19,8 @@
   (import hunk_diff :as hd)
   (import checkpoint_store :as cs)
   (import dual_tier_decider :as dtd)
+  (import rule_engine :as re)
+  (import diag_repair :as dr)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -249,16 +251,169 @@
        (cat "{\"id\":" (js/json-quote-str id)
             ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
 
+  ;; Convert wire rule source string into symbol.
+  (def- rule-source-sym ((s str)) -> sym
+    (cond
+      ((equal s "windsurf-rule") 'windsurf-rule)
+      ((equal s "windsurf-memory") 'windsurf-memory)
+      ((equal s "cursor-mdc") 'cursor-mdc)
+      ((equal s "codex-agents") 'codex-agents)
+      (t 'builtin)))
+
+  ;; Decode a RuleSpec from a parsed JSON object value.
+  (def- (rule-from-obj v) ((obj v)) -> re/RuleSpec
+    (re/make-rulespec (js/json-get-str obj "id" "")
+                      (rule-source-sym (js/json-get-str obj "source" "builtin"))
+                      (js/json-get-str obj "scopeGlob" "")
+                      (js/json-get-bool obj "alwaysApply" nil)
+                      (js/json-get-int obj "dirDepth" 0)
+                      (js/json-get-str obj "body" "")))
+
+  ;; Collect RuleSpec items from JSON vector xs[i..n) into acc.
+  (def- (rules-vec-loop v) ((xs (vec v)) (i i64) (n i64) (acc (list re/RuleSpec))) -> (list re/RuleSpec)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((item (at xs i)))
+        (if (mapp item)
+          (rules-vec-loop xs (fx+ i 1) n (cons (rule-from-obj item) acc))
+          (rules-vec-loop xs (fx+ i 1) n acc)))))
+
+  ;; Read optional rules array from request object; empty/absent uses default-rules.
+  (def- (rules-from-obj v) ((obj (map str v))) -> (list re/RuleSpec)
+    (let ((raw (get obj "rules")))
+      (if (vecp raw)
+        (let ((n (vec-len raw)))
+          (if (fx> n 0) (rules-vec-loop raw 0 n nil) (re/default-rules)))
+        (re/default-rules))))
+
+  ;; Serialize one RuleSpec to JSON object string.
+  (def- rule-json ((r re/RuleSpec)) -> str
+    (cat "{\"id\":" (js/json-quote-str (re/rulespec-id r))
+         ",\"source\":" (js/json-quote-str (str (re/rulespec-source r)))
+         ",\"scopeGlob\":" (js/json-quote-str (re/rulespec-scope-glob r))
+         ",\"alwaysApply\":" (if (re/rulespec-always-apply r) "true" "false")
+         ",\"dirDepth\":" (str (re/rulespec-dir-depth r))
+         ",\"priority\":" (str (re/rule-priority-score r))
+         ",\"body\":" (js/json-quote-str (re/rulespec-body r)) "}"))
+
+  ;; Serialize a list of RuleSpec records into a JSON array string.
+  (def- rule-list-loop ((xs (list re/RuleSpec)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((pfx (if first "" ","))
+             (item (cat pfx (rule-json (car xs))))
+             ((s1 !strbuf) (strbuf-push-str! sb item)))
+        (rule-list-loop (cdr xs) nil s1))))
+
+  ;; Handle scoped rule engine ops (rules_*).
+  (def- (dispatch-rules-op v) ((id str) (op str) (obj (map str v))) -> str
+    (cond
+      ((equal op "rules_glob")
+       (let ((ok (re/glob-match-p (j-str obj "pattern" "") (j-str obj "path" ""))))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"match\":" (if ok "true" "false") "}")))
+      ((equal op "rules_policy_hash")
+       (let ((rules (rules-from-obj obj)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"policyHash\":" (js/json-quote-str (re/policy-hash rules))
+              ",\"ruleCount\":" (str (len rules)) "}")))
+      ((equal op "rules_resolve")
+       (let* ((path (j-str obj "path" ""))
+              (rules (rules-from-obj obj))
+              (resolved (re/resolve-rules rules path))
+              (ph (re/policy-hash rules)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"path\":" (js/json-quote-str path)
+              ",\"policyHash\":" (js/json-quote-str ph)
+              ",\"count\":" (str (len resolved))
+              ",\"rules\":" (rule-list-loop resolved t (strbuf-push-byte! (strbuf-new 512) 91)) "}")))
+      (t
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
+
+  ;; Convert wire compiler tool string to symbol.
+  (def- diag-tool-sym ((s str)) -> sym
+    (cond
+      ((equal s "swiftc") 'swiftc)
+      ((equal s "alien") 'alien)
+      ((equal s "tsc") 'tsc)
+      ((equal s "go") 'go)
+      ((equal s "rustc") 'rustc)
+      (t 'auto)))
+
+  ;; Serialize one Diagnostic to JSON object string.
+  (def- diag-json ((d dr/Diagnostic)) -> str
+    (cat "{\"tool\":" (js/json-quote-str (str (dr/diagnostic-tool d)))
+         ",\"file\":" (js/json-quote-str (dr/diagnostic-file d))
+         ",\"line\":" (str (dr/diagnostic-line d))
+         ",\"col\":" (str (dr/diagnostic-col d))
+         ",\"severity\":" (js/json-quote-str (str (dr/diagnostic-severity d)))
+         ",\"code\":" (js/json-quote-str (dr/diagnostic-code d))
+         ",\"message\":" (js/json-quote-str (dr/diagnostic-message d)) "}"))
+
+  ;; Serialize a list of Diagnostic records into a JSON array string.
+  (def- diag-list-loop ((xs (list dr/Diagnostic)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((pfx (if first "" ","))
+             (item (cat pfx (diag-json (car xs))))
+             ((s1 !strbuf) (strbuf-push-str! sb item)))
+        (diag-list-loop (cdr xs) nil s1))))
+
+  ;; Handle compiler diagnostics & self-repair ops (diag_*).
+  (def- (dispatch-diag-op v) ((id str) (op str) (obj (map str v))) -> str
+    (cond
+      ((equal op "diag_parse")
+       (let* ((hint (diag-tool-sym (j-str obj "tool" "auto")))
+              (text (j-str obj "text" ""))
+              (cap (j-int obj "maxCount" 50))
+              (raw (dr/parse-diagnostics hint text))
+              (norm (dr/normalize-diagnostics raw cap))
+              (sig (dr/diagnostics-signature raw)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"count\":" (str (len norm))
+              ",\"signature\":" (js/json-quote-str sig)
+              ",\"diagnostics\":" (diag-list-loop norm t (strbuf-push-byte! (strbuf-new 512) 91)) "}")))
+      ((equal op "diag_repair_step")
+       (let* ((hint (diag-tool-sym (j-str obj "tool" "auto")))
+              (text (j-str obj "text" ""))
+              (cap (j-int obj "maxCount" 50))
+              (err-sig-in (j-str obj "errorSig" ""))
+              (st (dr/make-repairstate (j-int obj "iter" 0)
+                                       (j-int obj "maxIters" 3)
+                                       (j-str obj "lastSig" "")
+                                       (j-str obj "prevSig" "")))
+              (raw (if (fx> (len text) 0) (dr/parse-diagnostics hint text) nil))
+              (norm (dr/normalize-diagnostics raw cap))
+              (sig (if (fx> (len text) 0) (dr/diagnostics-signature raw) err-sig-in))
+              (dec (dr/repair-decision st sig))
+              (ns (dr/repairdecision-next-state dec)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"action\":" (js/json-quote-str (str (dr/repairdecision-action dec)))
+              ",\"reason\":" (js/json-quote-str (dr/repairdecision-reason dec))
+              ",\"signature\":" (js/json-quote-str sig)
+              ",\"nextState\":{\"iter\":" (str (dr/repairstate-iter ns))
+              ",\"maxIters\":" (str (dr/repairstate-max-iters ns))
+              ",\"lastSig\":" (js/json-quote-str (dr/repairstate-last-sig ns))
+              ",\"prevSig\":" (js/json-quote-str (dr/repairstate-prev-sig ns)) "}"
+              ",\"count\":" (str (len norm))
+              ",\"diagnostics\":" (diag-list-loop norm t (strbuf-push-byte! (strbuf-new 512) 91)) "}")))
+      (t
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
+
   ;; Handle the agentic DX ops (dx_*), kept apart from dispatch-op.
   (def- (dispatch-dx-op v) ((id str) (op str) (obj (map str v))) -> str
     (cond
       ((equal op "dx_guide")
-       (cat "{\"id\":" (js/json-quote-str id)
-            ",\"ok\":true,\"version\":" (js/json-quote-str (dx/dx-guide-version))
-            ",\"instructions\":" (js/json-quote-str (dx/dx-instructions))
-            ",\"guide\":" (js/json-quote-str (dx/dx-guide-markdown))
-            ",\"intents\":" (json-str-list (dx/dx-known-intents))
-            ",\"ades\":" (json-str-list (dx/dx-known-ades)) "}"))
+       (let ((ph (re/default-policy-hash)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"version\":" (js/json-quote-str (dx/dx-guide-version))
+              ",\"policyHash\":" (js/json-quote-str ph)
+              ",\"instructions\":" (js/json-quote-str (cat (dx/dx-instructions) " policyHash=" ph))
+              ",\"guide\":" (js/json-quote-str (dx/dx-guide-markdown))
+              ",\"intents\":" (json-str-list (dx/dx-known-intents))
+              ",\"ades\":" (json-str-list (dx/dx-known-ades)) "}")))
       ((equal op "dx_route")
        (let ((rt (dx/dx-route-intent (j-str obj "intent" ""))))
          (cat "{\"id\":" (js/json-quote-str id)
@@ -675,6 +830,10 @@
                  (dispatch-ckpt-op (j-str v "id" "") op v))
                 ((fx= (string-find op "dtd_" 0) 0)
                  (dispatch-dtd-op (j-str v "id" "") op v))
+                ((fx= (string-find op "rules_" 0) 0)
+                 (dispatch-rules-op (j-str v "id" "") op v))
+                ((fx= (string-find op "diag_" 0) 0)
+                 (dispatch-diag-op (j-str v "id" "") op v))
                 (t (dispatch-op (j-str v "id" "") op v)))))))))
 
   ;; Persistent stdio JSONL server loop (exits cleanly on EOF).
@@ -686,7 +845,7 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 39 kernel JSONL ops in-process.
+  ;; Verify all 44 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
           (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
@@ -726,7 +885,12 @@
           (r36 (handle-kernel-line "{\"id\":\"36\",\"op\":\"ckpt_compare\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":3,\"c1.bytesEstimate\":250,\"fromId\":\"c1\",\"toId\":\"c2\"}"))
           (r37 (handle-kernel-line "{\"id\":\"37\",\"op\":\"dtd_decide\",\"action\":\"delete\",\"target\":\"the old files\",\"ambiguity\":\"ambiguous\"}"))
           (r38 (handle-kernel-line "{\"id\":\"38\",\"op\":\"dtd_eval_rules\",\"action\":\"read\",\"target\":\"/home/u/.ssh/id_rsa\",\"ambiguity\":\"explicit\",\"ruleCount\":1,\"r0\":\"credential|*|allow|bad-allow\"}"))
-          (r39 (handle-kernel-line "{\"id\":\"39\",\"op\":\"dtd_eval_hook\",\"phase\":\"PreToolUse\",\"action\":\"read\",\"target\":\"src/a.aln\",\"ambiguity\":\"explicit\"}")))
+          (r39 (handle-kernel-line "{\"id\":\"39\",\"op\":\"dtd_eval_hook\",\"phase\":\"PreToolUse\",\"action\":\"read\",\"target\":\"src/a.aln\",\"ambiguity\":\"explicit\"}")
+          (r40 (handle-kernel-line "{\"id\":\"40\",\"op\":\"rules_glob\",\"pattern\":\"src/**/*.aln\",\"path\":\"src/plugins/rule_engine.aln\"}"))
+          (r41 (handle-kernel-line "{\"id\":\"41\",\"op\":\"rules_policy_hash\"}"))
+          (r42 (handle-kernel-line "{\"id\":\"42\",\"op\":\"rules_resolve\",\"path\":\"src/plugins/x.aln\"}"))
+          (r43 (handle-kernel-line "{\"id\":\"43\",\"op\":\"diag_parse\",\"tool\":\"auto\",\"text\":\"src/a.swift:1:2: error: bad\"}"))
+          (r44 (handle-kernel-line "{\"id\":\"44\",\"op\":\"diag_repair_step\",\"iter\":2,\"maxIters\":3,\"lastSig\":\"B\",\"prevSig\":\"A\",\"errorSig\":\"A\"}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
@@ -756,12 +920,13 @@
            (fx>= (string-find r21 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r22 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r23 "\"capsNoneZeroEgressProof\":\"caps-none-zero-egress-verified\"" 0) 0)
-           (fx>= (string-find r23 "\"pluginCount\":20" 0) 0)
+           (fx>= (string-find r23 "\"pluginCount\":22" 0) 0)
            (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)
            (fx< (string-find r25 "idle-server-7" 0) 0)
            (fx>= (string-find r25 "[{\"id\":\"idle-server-8\"" 0) 0)
            (fx>= (string-find r25 ",{\"id\":\"ade-over-limit\"" 0) 0)
            (fx>= (string-find r26 "\"version\":\"1.0.0\"" 0) 0)
+           (fx>= (string-find r26 "\"policyHash\":" 0) 0)
            (fx>= (string-find r27 "\"ade_codegraph\"" 0) 0)
            (fx>= (string-find r28 "\"format\":\"toml\"" 0) 0)
            (fx>= (string-find r29 "\"code\":\"unknown_tool\"" 0) 0)
@@ -778,4 +943,9 @@
            (fx>= (string-find r38 "\"decision\":\"deny\"" 0) 0)
            (fx>= (string-find r38 "\"hardSafety\":true" 0) 0)
            (fx>= (string-find r39 "\"decision\":\"allow\"" 0) 0)
-           (fx>= (string-find r39 "\"block\":false" 0) 0)))))
+           (fx>= (string-find r39 "\"block\":false" 0) 0
+           (fx>= (string-find r40 "\"match\":true" 0) 0)
+           (fx>= (string-find r41 "\"ruleCount\":5" 0) 0)
+           (fx>= (string-find r42 "\"count\":5" 0) 0)
+           (fx>= (string-find r43 "\"count\":1" 0) 0)
+           (fx>= (string-find r44 "\"action\":\"halt-oscillation\"" 0) 0)))))

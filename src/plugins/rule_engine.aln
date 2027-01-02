@@ -1,0 +1,273 @@
+;;; src/plugins/rule_engine.aln -- Pure-Alien (--strict-types --caps none) scoped rule engine.
+;;; Implements linear/polynomial-time deterministic glob matching (no catastrophic backtracking),
+;;; rule precedence (Windsurf rule > memory, Codex nested depth, scoped > alwaysApply),
+;;; and exact 64-bit FNV-1a policy hashing for SSOT policyHash pinning.
+
+(module rule_engine
+  (export
+    RuleSpec make-rulespec rulespec-id rulespec-source rulespec-scope-glob
+    rulespec-always-apply rulespec-dir-depth rulespec-body
+    max-glob-pattern-len max-glob-path-len
+    normalize-rel-path glob-match-p
+    rule-source-rank rule-priority-score rule-applies-p rule-outranks-p
+    resolve-rules default-rules
+    fnv1a-64-hex policy-hash default-policy-hash)
+
+  ;; Scoped instruction rule originating from Cursor, Codex, Windsurf, or builtin policy.
+  (struct RuleSpec
+    (id str)
+    (source sym)
+    (scope-glob str)
+    (always-apply bool)
+    (dir-depth i64)
+    (body str))
+
+  ;; Maximum accepted glob pattern length (guards against pathological inputs).
+  (def max-glob-pattern-len () -> i64
+    256)
+
+  ;; Maximum accepted target path length (guards against pathological inputs).
+  (def max-glob-path-len () -> i64
+    1024)
+
+  ;; Convert backslashes to forward slashes in s starting at index i.
+  (def- slash-norm-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (nb (if (fx= b 92) 47 b)))
+        (slash-norm-loop s (fx+ i 1) n (strbuf-push-byte! sb nb)))))
+
+  ;; Strip leading "./" segments from a slash-normalized relative path.
+  (def- strip-dot-slash ((s str)) -> str
+    (if (and (fx>= (len s) 2) (fx= (byte s 0) 46) (fx= (byte s 1) 47))
+      (strip-dot-slash (sub s 2 (len s)))
+      s))
+
+  ;; Normalize path separators to '/' and strip leading "./" prefixes.
+  (def normalize-rel-path ((path str)) -> str
+    (strip-dot-slash (slash-norm-loop path 0 (len path) (strbuf-new (len path)))))
+
+  ;; Advance past consecutive '*' bytes in pat starting at i.
+  (def- skip-stars ((pat str) (i i64) (pn i64)) -> i64
+    (if (and (fx< i pn) (fx= (byte pat i) 42))
+      (skip-stars pat (fx+ i 1) pn)
+      i))
+
+  ;; Advance ti forward to the index immediately after the next '/' byte, or tn+1 if none.
+  (def- next-after-slash ((txt str) (ti i64) (tn i64)) -> i64
+    (cond
+      ((fx>= ti tn) (fx+ tn 1))
+      ((fx= (byte txt ti) 47) (fx+ ti 1))
+      (t (next-after-slash txt (fx+ ti 1) tn))))
+
+  ;; Two-tier rollback glob matcher (O(P*S) worst case, zero exponential backtracking).
+  ;; Keeps one inner '*' rollback (sp, st) and one outer '**'/'**/' rollback (dsp, dst, dmode).
+  ;; dmode: 0 = none, 2 = '**' (any byte), 3 = '**/' (whole segment boundary).
+  (def- glob-step
+      ((pat str) (pn i64) (pi i64)
+       (txt str) (tn i64) (ti i64)
+       (sp i64) (st i64)
+       (dsp i64) (dst i64) (dmode i64)) -> bool
+    (cond
+      ;; End of target text: remaining pattern must consist only of '*' or '**/'.
+      ((fx>= ti tn)
+       (cond
+         ((fx>= pi pn) t)
+         ((fx= (byte pat pi) 42)
+          (let ((np (skip-stars pat pi pn)))
+            (if (and (fx>= (fx- np pi) 2) (fx< np pn) (fx= (byte pat np) 47))
+              (glob-step pat pn (fx+ np 1) txt tn ti sp st dsp dst dmode)
+              (glob-step pat pn np txt tn ti sp st dsp dst dmode))))
+         (t nil)))
+      ;; Wildcard '*' or '**' or '**/'.
+      ((and (fx< pi pn) (fx= (byte pat pi) 42))
+       (let* ((np (skip-stars pat pi pn))
+              (is-double (fx>= (fx- np pi) 2)))
+         (cond
+           ((and is-double (fx< np pn) (fx= (byte pat np) 47))
+            ;; '**/' matches zero or more whole directory segments.
+            (glob-step pat pn (fx+ np 1) txt tn ti -1 0 (fx+ np 1) ti 3))
+           (is-double
+            ;; '**' matches zero or more of any byte including '/'.
+            (glob-step pat pn np txt tn ti -1 0 np ti 2))
+           (t
+            ;; '*' matches zero or more non-'/' bytes within current segment.
+            (glob-step pat pn np txt tn ti np ti dsp dst dmode)))))
+      ;; '?' matches any single non-'/' byte.
+      ((and (fx< pi pn) (fx= (byte pat pi) 63) (not (fx= (byte txt ti) 47)))
+       (glob-step pat pn (fx+ pi 1) txt tn (fx+ ti 1) sp st dsp dst dmode))
+      ;; Exact byte match.
+      ((and (fx< pi pn) (fx= (byte pat pi) (byte txt ti)))
+       (glob-step pat pn (fx+ pi 1) txt tn (fx+ ti 1) sp st dsp dst dmode))
+      ;; Inner '*' rollback within current segment (cannot cross '/').
+      ((and (fx> sp 0) (fx< st tn) (not (fx= (byte txt st) 47)))
+       (let ((nst (fx+ st 1)))
+         (glob-step pat pn sp txt tn nst sp nst dsp dst dmode)))
+      ;; Outer '**' rollback across any byte including '/'.
+      ((and (fx= dmode 2) (fx< dst tn))
+       (let ((ndst (fx+ dst 1)))
+         (glob-step pat pn dsp txt tn ndst -1 0 dsp ndst 2)))
+      ;; Outer '**/' rollback strictly to the next segment boundary after '/'.
+      ((fx= dmode 3)
+       (let ((ndst (next-after-slash txt dst tn)))
+         (if (fx> ndst tn)
+           nil
+           (glob-step pat pn dsp txt tn ndst -1 0 dsp ndst 3))))
+      (t nil)))
+
+  ;; Match path against glob pattern supporting '*', '**', '**/', '?', and exact paths.
+  ;; Rejects empty/oversized patterns and oversized paths deterministically.
+  (def glob-match-p ((pattern str) (path str)) -> bool
+    (cond
+      ((or (fx= (len pattern) 0)
+           (fx> (len pattern) (max-glob-pattern-len))
+           (fx> (len path) (max-glob-path-len)))
+       nil)
+      (t
+       (let* ((np (normalize-rel-path pattern))
+              (nt (normalize-rel-path path))
+              (pn (len np))
+              (tn (len nt)))
+         (if (fx= pn 0)
+           nil
+           (glob-step np pn 0 nt tn 0 -1 0 -1 0 0))))))
+
+  ;; Base precedence weight for rule source (Windsurf rule outranks memory unconditionally).
+  (def rule-source-rank ((src sym)) -> i64
+    (cond
+      ((eq src 'windsurf-rule) 40)
+      ((eq src 'cursor-mdc) 30)
+      ((eq src 'codex-agents) 20)
+      ((eq src 'builtin) 10)
+      (t 0)))
+
+  ;; Total numeric precedence score; higher wins.
+  ;; Non-memory rules always outrank windsurf-memory; deeper dir-depth outranks shallower;
+  ;; glob-scoped rules outrank alwaysApply rules at the same depth and source.
+  (def rule-priority-score ((r RuleSpec)) -> i64
+    (let* ((src (rulespec-source r))
+           (mem-bonus (if (eq src 'windsurf-memory) 0 10000))
+           (raw-d (rulespec-dir-depth r))
+           (depth (cond ((fx< raw-d 0) 0) ((fx> raw-d 1000) 1000) (t raw-d)))
+           (scope-bonus (if (rulespec-always-apply r) 0 5)))
+      (fx+ mem-bonus
+           (fx+ (fx* depth 100)
+                (fx+ (rule-source-rank src) scope-bonus)))))
+
+  ;; Return true when rule r applies to target-path.
+  (def rule-applies-p ((r RuleSpec) (target-path str)) -> bool
+    (if (rulespec-always-apply r)
+      t
+      (glob-match-p (rulespec-scope-glob r) target-path)))
+
+  ;; Return true when string a is lexicographically less than string b.
+  (def- str-lt-loop ((a str) (an i64) (b str) (bn i64) (i i64)) -> bool
+    (cond
+      ((and (fx>= i an) (fx>= i bn)) nil)
+      ((fx>= i an) t)
+      ((fx>= i bn) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a an b bn (fx+ i 1)))))
+
+  ;; Return true when rule a strictly outranks rule b (higher score, then id ascending).
+  (def rule-outranks-p ((a RuleSpec) (b RuleSpec)) -> bool
+    (let ((sa (rule-priority-score a))
+          (sb (rule-priority-score b)))
+      (cond
+        ((fx> sa sb) t)
+        ((fx< sa sb) nil)
+        (t (let ((ia (rulespec-id a))
+                 (ib (rulespec-id b)))
+             (str-lt-loop ia (len ia) ib (len ib) 0))))))
+
+  ;; Insert rule r into an already precedence-sorted list.
+  (def- insert-rule ((r RuleSpec) (xs (list RuleSpec))) -> (list RuleSpec)
+    (cond
+      ((null xs) (list r))
+      ((rule-outranks-p r (car xs)) (cons r xs))
+      (t (cons (car xs) (insert-rule r (cdr xs))))))
+
+  ;; Filter rules applicable to target-path and sort highest priority first.
+  (def- resolve-loop ((rules (list RuleSpec)) (target-path str) (acc (list RuleSpec))) -> (list RuleSpec)
+    (if (null rules)
+      acc
+      (let ((r (car rules)))
+        (if (rule-applies-p r target-path)
+          (resolve-loop (cdr rules) target-path (insert-rule r acc))
+          (resolve-loop (cdr rules) target-path acc)))))
+
+  ;; Sort rules deterministically without filtering by target path.
+  (def- sort-rules ((rules (list RuleSpec)) (acc (list RuleSpec))) -> (list RuleSpec)
+    (if (null rules)
+      acc
+      (sort-rules (cdr rules) (insert-rule (car rules) acc))))
+
+  ;; Resolve all rules applying to target-path, ordered highest precedence first.
+  (def resolve-rules ((rules (list RuleSpec)) (target-path str)) -> (list RuleSpec)
+    (resolve-loop rules target-path nil))
+
+  ;; Canonical baseline rule set for Alien Harness ADE SSOT policy hashing.
+  (def default-rules () -> (list RuleSpec)
+    (list
+      (make-rulespec "core-clean-room" 'builtin "" t 0
+                     "Clean-room Pure-Alien only; zero unvetted external code.")
+      (make-rulespec "core-verify-first" 'builtin "" t 0
+                     "Report only verified tool outputs; verify before claiming pass.")
+      (make-rulespec "core-no-secrets" 'builtin "" t 0
+                     "Never emit or request raw secrets; pass env var names only.")
+      (make-rulespec "aln-strict-caps" 'cursor-mdc "src/plugins/*.aln" nil 1
+                     "Leaf plugins must pass --strict-types --caps none and alien-pit >= 9000 bps.")
+      (make-rulespec "root-agents" 'codex-agents "" t 0
+                     "Respect GrailGuard and sandbox verdicts; do not bypass denied actions.")))
+
+  ;; Push a 32-bit unsigned integer as 8 lowercase hex characters.
+  (def- push-hex32 ((sb !strbuf) (v i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0)
+      sb
+      (let* ((nib (fxand (fxshr v shift) 15))
+             (ch (if (fx< nib 10) (fx+ 48 nib) (fx+ 87 nib)))
+             ((s1 !strbuf) (strbuf-push-byte! sb ch)))
+        (push-hex32 s1 v (fx- shift 4)))))
+
+  ;; Compute exact 64-bit FNV-1a loop over bytes s[i..n) into (hi, lo) limbs.
+  ;; Prime 0x100000001b3 = 2^40 + 435; max intermediate value < 2^41 (fixnum safe).
+  (def- fnv1a-64-loop ((s str) (i i64) (n i64) (hi i64) (lo i64)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (push-hex32 (push-hex32 (strbuf-new 16) hi 28) lo 28))
+      (let* ((lo-x (fxxor lo (byte s i)))
+             (p-x (fx* lo-x 435))
+             (nlo (fxand p-x 4294967295))
+             (carry (fxshr p-x 32))
+             (nhi (fxand (fx+ (fx+ (fx* hi 435) carry)
+                              (fxshl (fxand lo-x 16777215) 8))
+                         4294967295)))
+        (fnv1a-64-loop s (fx+ i 1) n nhi nlo))))
+
+  ;; Compute exact 64-bit FNV-1a digest of s as a 16-char lowercase hex string.
+  ;; Offset basis 0xcbf29ce484222325 (hi=3421674724, lo=2216829733).
+  (def fnv1a-64-hex ((s str)) -> str
+    (fnv1a-64-loop s 0 (len s) 3421674724 2216829733))
+
+  ;; Append canonical representation of one RuleSpec into sb for deterministic hashing.
+  (def- serialize-rules-loop ((rules (list RuleSpec)) (sb !strbuf)) -> str
+    (if (null rules)
+      (strbuf-to-str sb)
+      (let* ((r (car rules))
+             (line (cat (rulespec-id r) "|"
+                        (str (rulespec-source r)) "|"
+                        (rulespec-scope-glob r) "|"
+                        (if (rulespec-always-apply r) "1" "0") "|"
+                        (str (rulespec-dir-depth r)) "|"
+                        (rulespec-body r) "\n")))
+        (serialize-rules-loop (cdr rules) (strbuf-push-str! sb line)))))
+
+  ;; Compute deterministic 64-bit FNV-1a policyHash over the canonical sorted rule set.
+  (def policy-hash ((rules (list RuleSpec))) -> str
+    (let ((ordered (sort-rules rules nil)))
+      (fnv1a-64-hex (serialize-rules-loop ordered (strbuf-new 512)))))
+
+  ;; Return the pinned SSOT policyHash for default-rules.
+  (def default-policy-hash () -> str
+    (policy-hash (default-rules))))
