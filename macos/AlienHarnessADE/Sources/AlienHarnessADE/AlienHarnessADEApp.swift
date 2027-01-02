@@ -1018,6 +1018,22 @@ enum AlienHarnessADEntry {
     let mcpCallSch = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_schedule_manage\",\"arguments\":{\"action\":\"validate\",\"title\":\"Weekly\",\"cron\":\"0 17 * * 5\",\"prompt\":\"Summarize status\"}}}")
     let mcpCallDiff = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_review_diff\",\"arguments\":{\"diff\":\"diff --git a/a b/a\\n+x\\n-y\"}}}")
     let mcpCallTraj = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_get_trajectory\",\"arguments\":{\"limit\":10}}}")
+    let mcpIgStatus = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"status\"}}}")
+    let mcpIgEsc1 = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"esc\",\"paneId\":\"chat\",\"nowMs\":1000}}}")
+    let mcpIgEsc2 = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"esc\",\"paneId\":\"terminal\",\"nowMs\":1400}}}")
+    let mcpIgCheck = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"check\",\"paneId\":\"diff\",\"plannerState\":\"executing\"}}}")
+    let mcpIgResetNo = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"reset\",\"confirmedSafe\":false}}}")
+    let mcpIgResetYes = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_interrupt_control\",\"arguments\":{\"action\":\"reset\",\"confirmedSafe\":true}}}")
+    let mcpEgress = liveRouter.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_egress_audit\",\"arguments\":{}}}")
+    let mcpSafetyOk = (mcpIgStatus.responses.first?.contains("armed") == true)
+      && (mcpIgEsc1.responses.first?.contains("esc-pending") == true)
+      && (mcpIgEsc2.responses.first?.contains("halted") == true)
+      && (mcpIgCheck.responses.first?.contains("allPanesBlocked") == true)
+      && (mcpIgCheck.responses.first?.contains("\\\"allowed\\\":false") == true)
+      && (mcpIgResetNo.responses.first?.contains("halted") == true)
+      && (mcpIgResetYes.responses.first?.contains("armed") == true)
+      && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":15") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)
@@ -1041,6 +1057,9 @@ enum AlienHarnessADEntry {
       && (mcpToolsText.contains("ade_schedule_manage") == true)
       && (mcpToolsText.contains("ade_review_diff") == true)
       && (mcpToolsText.contains("ade_get_trajectory") == true)
+      && (mcpToolsText.contains("ade_interrupt_control") == true)
+      && (mcpToolsText.contains("ade_egress_audit") == true)
+      && mcpSafetyOk
       && mcpReadSessionOk
       && mcpGgOk
       && (mcpCallMask.responses.first?.contains("[REDACTED]") == true)

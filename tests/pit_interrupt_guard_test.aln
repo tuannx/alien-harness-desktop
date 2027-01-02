@@ -1,0 +1,182 @@
+;;; tests/pit_interrupt_guard_test.aln -- Mutation-hardened tests for interrupt_guard.aln.
+
+(import interrupt_guard :as ig)
+
+;; Assert condition ok, printing msg on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two integers are equal.
+(def- assert-int ((got i64) (want i64) (msg str)) -> bool !io
+  (assert-true (fx= got want) (cat msg ": got=" (str got) " want=" (str want))))
+
+;; Assert two strings are equal.
+(def- assert-str ((got str) (want str) (msg str)) -> bool !io
+  (assert-true (equal got want) (cat msg ": got=" got " want=" want)))
+
+;; Assert phase symbol matches expected symbol.
+(def- assert-phase ((st ig/InterruptState) (want sym) (msg str)) -> bool !io
+  (assert-true (eq (ig/interruptstate-phase st) want)
+               (cat msg ": got=" (str (ig/interruptstate-phase st)) " want=" (str want))))
+
+;; Check dispatch-allowed-p across all 13 panes matches want.
+(def- check-all-panes-want
+    ((st ig/InterruptState) (panes (list str)) (planner sym) (frame i64) (want bool)) -> bool !io
+  (if (null panes)
+    t
+    (let ((got (ig/dispatch-allowed-p st (car panes) planner frame)))
+      (and (assert-true (if want got (not got))
+                        (cat "pane=" (car panes) " planner=" (str planner) " frame=" (str frame)))
+           (check-all-panes-want st (cdr panes) planner frame want)))))
+
+;; Test pane list completeness and validation boundaries.
+(def- test-panes () -> bool !io
+  (let ((panes (ig/known-ade-panes)))
+    (and (assert-int (len panes) 13 "13 ADE panes")
+         (assert-int (ig/double-esc-window-ms) 800 "800ms window")
+         (assert-true (ig/valid-pane-p "files") "files valid")
+         (assert-true (ig/valid-pane-p "chat") "chat valid")
+         (assert-true (ig/valid-pane-p "diff") "diff valid")
+         (assert-true (ig/valid-pane-p "approval") "approval valid")
+         (assert-true (ig/valid-pane-p "palette") "palette valid")
+         (assert-true (ig/valid-pane-p "codegraph") "codegraph valid")
+         (assert-true (ig/valid-pane-p "team") "team valid")
+         (assert-true (ig/valid-pane-p "terminal") "terminal valid")
+         (assert-true (ig/valid-pane-p "sessions") "sessions valid")
+         (assert-true (ig/valid-pane-p "action-cards") "action-cards valid")
+         (assert-true (ig/valid-pane-p "deliverables") "deliverables valid")
+         (assert-true (ig/valid-pane-p "jobs") "jobs valid")
+         (assert-true (ig/valid-pane-p "plugins") "plugins valid")
+         (assert-true (not (ig/valid-pane-p "")) "empty invalid")
+         (assert-true (not (ig/valid-pane-p "unknown")) "unknown invalid")
+         (assert-true (not (ig/valid-pane-p "chat-2")) "suffix invalid"))))
+
+;; Test initial armed state and phase strings.
+(def- test-armed-and-phases () -> bool !io
+  (let ((s0 (ig/make-armed-state))
+        (s1 (ig/make-interruptstate 'esc-pending 100 -1 "esc-pending" "chat" 0))
+        (s2 (ig/make-interruptstate 'halted 100 5 "double-esc" "chat" 0))
+        (s3 (ig/make-interruptstate 'bogus -1 -1 "bad" "" 0)))
+    (and (assert-phase s0 'armed "initial armed")
+         (assert-int (ig/interruptstate-first-esc-ms s0) -1 "init first-esc")
+         (assert-int (ig/interruptstate-halt-frame s0) -1 "init halt-frame")
+         (assert-str (ig/interruptstate-last-reason s0) "armed" "init reason")
+         (assert-str (ig/interruptstate-halt-pane s0) "" "init pane")
+         (assert-int (ig/interruptstate-blocked-count s0) 0 "init blocked")
+         (assert-str (ig/interrupt-phase-str s0) "armed" "phase str armed")
+         (assert-str (ig/interrupt-phase-str s1) "esc-pending" "phase str esc-pending")
+         (assert-str (ig/interrupt-phase-str s2) "halted" "phase str halted")
+         (assert-str (ig/interrupt-phase-str s3) "unknown" "phase str unknown"))))
+
+;; Test double-Esc state machine boundaries (exact 0, 800, 801, negative delta).
+(def- test-double-esc () -> bool !io
+  (let* ((s0 (ig/make-armed-state))
+         (s1 (ig/interrupt-on-esc s0 1000 10 "chat"))
+         (s-exact-0 (ig/interrupt-on-esc s1 1000 11 "terminal"))
+         (s-exact-800 (ig/interrupt-on-esc s1 1800 12 "diff"))
+         (s-over-801 (ig/interrupt-on-esc s1 1801 13 "files"))
+         (s-neg-delta (ig/interrupt-on-esc s1 999 14 "team"))
+         (s-stay-halted (ig/interrupt-on-esc s-exact-800 1850 99 "jobs"))
+         (s-after-exp (ig/interrupt-on-esc s-over-801 2601 15 "plugins"))
+         (s-with-blk (ig/interrupt-record-block s1))
+         (s-blk-halt (ig/interrupt-on-esc s-with-blk 1200 20 "palette"))
+         (s-blk-exp (ig/interrupt-on-esc s-with-blk 2200 21 "palette")))
+    (and (assert-phase s1 'esc-pending "first esc pending")
+         (assert-int (ig/interruptstate-first-esc-ms s1) 1000 "first esc ts")
+         (assert-int (ig/interruptstate-halt-frame s1) -1 "first esc no halt frame")
+         (assert-str (ig/interruptstate-last-reason s1) "esc-pending" "first esc reason")
+         (assert-str (ig/interruptstate-halt-pane s1) "chat" "first esc pane")
+         (assert-phase s-exact-0 'halted "delta 0 halts")
+         (assert-int (ig/interruptstate-halt-frame s-exact-0) 11 "delta 0 frame")
+         (assert-str (ig/interruptstate-last-reason s-exact-0) "double-esc" "delta 0 reason")
+         (assert-str (ig/interruptstate-halt-pane s-exact-0) "terminal" "delta 0 pane")
+         (assert-phase s-exact-800 'halted "delta 800 halts")
+         (assert-int (ig/interruptstate-first-esc-ms s-exact-800) 1000 "halt keeps first esc ts")
+         (assert-int (ig/interruptstate-halt-frame s-exact-800) 12 "delta 800 frame")
+         (assert-str (ig/interruptstate-halt-pane s-exact-800) "diff" "delta 800 pane")
+         (assert-phase s-over-801 'esc-pending "delta 801 restarts")
+         (assert-int (ig/interruptstate-first-esc-ms s-over-801) 1801 "delta 801 new ts")
+         (assert-str (ig/interruptstate-last-reason s-over-801) "esc-window-expired" "delta 801 reason")
+         (assert-str (ig/interruptstate-halt-pane s-over-801) "files" "delta 801 pane")
+         (assert-phase s-neg-delta 'esc-pending "neg delta restarts")
+         (assert-int (ig/interruptstate-first-esc-ms s-neg-delta) 999 "neg delta ts")
+         (assert-str (ig/interruptstate-last-reason s-neg-delta) "esc-window-expired" "neg delta reason")
+         (assert-phase s-stay-halted 'halted "halted ignores esc")
+         (assert-int (ig/interruptstate-halt-frame s-stay-halted) 12 "halted keeps frame")
+         (assert-str (ig/interruptstate-halt-pane s-stay-halted) "diff" "halted keeps pane")
+         (assert-phase s-after-exp 'halted "second esc after restart halts")
+         (assert-int (ig/interruptstate-halt-frame s-after-exp) 15 "restarted halt frame")
+         (assert-int (ig/interruptstate-blocked-count s-blk-halt) 1 "halt preserves blocked count")
+         (assert-int (ig/interruptstate-blocked-count s-blk-exp) 1 "expire preserves blocked count"))))
+
+;; Test tick expiration boundary and halt immunity.
+(def- test-tick () -> bool !io
+  (let* ((s0 (ig/make-armed-state))
+         (s1 (ig/interrupt-on-esc (ig/interrupt-record-block s0) 1000 1 "chat"))
+         (t-at-800 (ig/interrupt-tick s1 1800))
+         (t-at-801 (ig/interrupt-tick s1 1801))
+         (t-armed (ig/interrupt-tick s0 9999))
+         (sh (ig/interrupt-halt s1 5 "chat" "manual"))
+         (t-halted (ig/interrupt-tick sh 99999)))
+    (and (assert-phase t-at-800 'esc-pending "tick at 800 stays pending")
+         (assert-phase t-at-801 'armed "tick at 801 expires to armed")
+         (assert-int (ig/interruptstate-first-esc-ms t-at-801) -1 "expired resets first-esc")
+         (assert-str (ig/interruptstate-last-reason t-at-801) "armed" "expired reason")
+         (assert-str (ig/interruptstate-halt-pane t-at-801) "" "expired clears pane")
+         (assert-int (ig/interruptstate-blocked-count t-at-801) 1 "expired keeps blocked count")
+         (assert-phase t-armed 'armed "tick on armed stays armed")
+         (assert-phase t-halted 'halted "tick never clears halt"))))
+
+;; Test explicit halt, default reason, first-halt-wins, reset confirmation, and record-block.
+(def- test-halt-reset-block () -> bool !io
+  (let* ((s0 (ig/make-armed-state))
+         (s1 (ig/interrupt-on-esc s0 500 2 "approval"))
+         (sh1 (ig/interrupt-halt s1 42 "terminal" ""))
+         (sh2 (ig/interrupt-halt sh1 99 "chat" "second"))
+         (sh-named (ig/interrupt-halt s0 77 "diff" "user-abort"))
+         (r-denied (ig/interrupt-reset sh1 nil))
+         (r-ok (ig/interrupt-reset sh1 t))
+         (sb (ig/interrupt-record-block (ig/interrupt-record-block sh1))))
+    (and (assert-phase sh1 'halted "explicit halt latches")
+         (assert-int (ig/interruptstate-first-esc-ms sh1) 500 "halt keeps first-esc")
+         (assert-int (ig/interruptstate-halt-frame sh1) 42 "halt frame")
+         (assert-str (ig/interruptstate-last-reason sh1) "explicit-halt" "empty reason fallback")
+         (assert-str (ig/interruptstate-halt-pane sh1) "terminal" "halt pane")
+         (assert-str (ig/interruptstate-last-reason sh-named) "user-abort" "explicit reason kept")
+         (assert-int (ig/interruptstate-halt-frame sh2) 42 "first halt wins frame")
+         (assert-str (ig/interruptstate-last-reason sh2) "explicit-halt" "first halt wins reason")
+         (assert-str (ig/interruptstate-halt-pane sh2) "terminal" "first halt wins pane")
+         (assert-phase r-denied 'halted "reset without confirm stays halted")
+         (assert-phase r-ok 'armed "reset with confirm arms")
+         (assert-int (ig/interruptstate-halt-frame r-ok) -1 "reset clears halt frame")
+         (assert-int (ig/interruptstate-blocked-count sb) 2 "blocked count increments"))))
+
+;; Test dispatch-allowed-p invariant across all 13 panes and all planner states.
+(def- test-dispatch-invariant () -> bool !io
+  (let* ((panes (ig/known-ade-panes))
+         (s-armed (ig/make-armed-state))
+         (s-pend (ig/interrupt-on-esc s-armed 100 1 "chat"))
+         (s-halt (ig/interrupt-on-esc s-pend 400 7 "chat"))
+         (s-corrupt-frame (ig/make-interruptstate 'armed -1 0 "corrupt" "chat" 0))
+         (s-corrupt-phase (ig/make-interruptstate 'halted -1 -1 "corrupt" "chat" 0))
+         (s-unknown-phase (ig/make-interruptstate 'weird -1 -1 "weird" "chat" 0)))
+    (and (check-all-panes-want s-armed panes 'idle 0 t)
+         (check-all-panes-want s-pend panes 'executing 1 t)
+         (assert-true (not (ig/dispatch-allowed-p s-armed "not-a-pane" 'idle 0)) "unknown pane denied")
+         (assert-true (not (ig/dispatch-allowed-p s-armed "chat" 'idle -1)) "negative frame denied")
+         (assert-true (ig/all-panes-blocked-p s-halt 'idle 7) "halt frame blocks all 13 idle")
+         (assert-true (ig/all-panes-blocked-p s-halt 'planning 8) "halt blocks planning")
+         (assert-true (ig/all-panes-blocked-p s-halt 'executing 9) "halt blocks executing")
+         (assert-true (ig/all-panes-blocked-p s-halt 'streaming 100) "halt blocks streaming")
+         (assert-true (ig/all-panes-blocked-p s-halt 'waiting-approval 101) "halt blocks waiting")
+         (assert-true (ig/all-panes-blocked-p s-corrupt-frame 'executing 0) "corrupt halt-frame=0 blocks")
+         (assert-true (ig/all-panes-blocked-p s-corrupt-phase 'executing 5) "corrupt phase=halted blocks")
+         (assert-true (not (ig/dispatch-allowed-p s-unknown-phase "chat" 'idle 5)) "unknown phase fails closed")
+         (assert-true (not (ig/all-panes-blocked-p s-armed 'idle 0)) "armed is not blocked"))))
+
+;; Run all interrupt_guard test suites.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-panes) (test-armed-and-phases) (test-double-esc)
+           (test-tick) (test-halt-reset-block) (test-dispatch-invariant))
+    (progn (print "[PASS] interrupt_guard") 0)
+    1))

@@ -1,0 +1,158 @@
+;;; src/plugins/egress_manifest.aln -- Pure-Alien (--strict-types --caps none) capability
+;;; and data-egress contract table + strict fail-closed validator for all shipped plugins.
+
+(module egress_manifest
+  (export
+    EgressEntry make-egressentry
+    egressentry-plugin-id egressentry-caps egressentry-egress-class
+    egressentry-destination egressentry-route egressentry-disclosure
+    EgressVerdict make-egressverdict
+    egressverdict-pass egressverdict-rule egressverdict-plugin-id egressverdict-reason
+    valid-egress-class-p zero-egress-class-p
+    default-egress-manifest default-runtime-paths
+    lookup-egress-entry validate-egress-entry validate-plugin-egress
+    validate-all-entries validate-manifest-for-plugins
+    count-zero-egress all-zero-egress-p)
+
+  ;; Declared capability and egress disclosure for one plugin or runtime path.
+  (struct EgressEntry
+    (plugin-id str)
+    (caps str)
+    (egress-class str)
+    (destination str)
+    (route str)
+    (disclosure str))
+
+  ;; Validation verdict with stable rule id:
+  ;; egress-ok, egress-missing, egress-cap-mismatch, or egress-unknown.
+  (struct EgressVerdict
+    (pass bool)
+    (rule str)
+    (plugin-id str)
+    (reason str))
+
+  ;; Return true if cls is a recognized egress classification.
+  (def valid-egress-class-p ((cls str)) -> bool
+    (or (equal cls "none")
+        (equal cls "local-only")
+        (equal cls "loopback")
+        (equal cls "opt-in-cloud")))
+
+  ;; Return true if cls emits zero outbound network traffic.
+  (def zero-egress-class-p ((cls str)) -> bool
+    (or (equal cls "none")
+        (equal cls "local-only")))
+
+  ;; Build one pure zero-egress leaf plugin entry.
+  (def- leaf-entry ((plugin-id str) (disclosure str)) -> EgressEntry
+    (make-egressentry plugin-id "none" "none" "local-memory" "in-process" disclosure))
+
+  ;; Complete egress manifest covering all 15 pure-Alien leaf plugins in src/plugins/.
+  (def default-egress-manifest () -> (list EgressEntry)
+    (list
+      (leaf-entry "desktop_ir" "Pure layout, keybind, and RPC event classifier; no I/O.")
+      (leaf-entry "action_cards" "Pure approval card state machine; no I/O.")
+      (leaf-entry "chunked_list" "Pure virtualized viewport math; no I/O.")
+      (leaf-entry "command_palette" "Pure command filter and ranking; no I/O.")
+      (leaf-entry "goal_driver" "Pure goal round budget state machine; no I/O.")
+      (leaf-entry "plugin_registry" "Pure plugin toggle and secret masking rules; no I/O.")
+      (leaf-entry "model_registry" "Pure provider/model schema validation; no I/O.")
+      (leaf-entry "session_sync" "Pure session filtering and ordering; no I/O.")
+      (leaf-entry "protocol_gateway" "Pure ACP/MCP version and loopback checks; no I/O.")
+      (leaf-entry "grailguard" "Pure fail-closed command, skill, and secret policy; no I/O.")
+      (leaf-entry "automation_scheduler" "Pure cron schedule validation and due checks; no I/O.")
+      (leaf-entry "trajectory_review" "Pure diff stats and trace lane summarization; no I/O.")
+      (leaf-entry "dev_gate" "Pure memory, growth, and complexity gate rules; no I/O.")
+      (leaf-entry "interrupt_guard" "Pure double-Esc and halt latch state machine; no I/O.")
+      (leaf-entry "egress_manifest" "Pure capability and egress contract validator; no I/O.")))
+
+  ;; Host/runtime data paths outside pure --caps none leaf plugins.
+  (def default-runtime-paths () -> (list EgressEntry)
+    (list
+      (make-egressentry "local-voice-asr" "io" "local-only" "on-device"
+                        "local-process" "On-device VAD/ASR audio stays local; never streamed to cloud.")
+      (make-egressentry "acp-mcp-loopback" "net" "loopback" "127.0.0.1"
+                        "loopback-tcp-http" "ACP (7341) and MCP (7342) bind strictly to loopback.")
+      (make-egressentry "opt-in-cloud-llm" "net" "opt-in-cloud" "user-configured-provider"
+                        "https-explicit-key" "Prompts leave only when user configures a provider API key.")))
+
+  ;; Find the matching entry for plugin-id, returning a singleton list or nil.
+  (def lookup-egress-entry ((entries (list EgressEntry)) (plugin-id str)) -> (list EgressEntry)
+    (cond
+      ((null entries) nil)
+      ((equal (egressentry-plugin-id (car entries)) plugin-id) (list (car entries)))
+      (t (lookup-egress-entry (cdr entries) plugin-id))))
+
+  ;; Validate one EgressEntry against an optional expected capability string.
+  ;; Pass empty expected-caps to validate internal invariants only.
+  (def validate-egress-entry ((entry EgressEntry) (expected-caps str)) -> EgressVerdict
+    (let ((pid (egressentry-plugin-id entry))
+          (caps (egressentry-caps entry))
+          (cls (egressentry-egress-class entry))
+          (dst (egressentry-destination entry))
+          (rt (egressentry-route entry))
+          (disc (egressentry-disclosure entry)))
+      (cond
+        ((fx= (len pid) 0)
+         (make-egressverdict nil "egress-missing" "" "entry missing plugin-id"))
+        ((not (valid-egress-class-p cls))
+         (make-egressverdict nil "egress-unknown" pid (cat "unknown egress class: " cls)))
+        ((or (fx= (len dst) 0) (fx= (len rt) 0) (fx= (len disc) 0))
+         (make-egressverdict nil "egress-unknown" pid "incomplete egress disclosure fields"))
+        ((and (equal caps "none") (not (zero-egress-class-p cls)))
+         (make-egressverdict nil "egress-cap-mismatch" pid
+                             (cat "caps=none cannot declare egress=" cls)))
+        ((and (fx> (len expected-caps) 0) (not (equal caps expected-caps)))
+         (make-egressverdict nil "egress-cap-mismatch" pid
+                             (cat "expected caps=" expected-caps " got caps=" caps)))
+        (t (make-egressverdict t "egress-ok" pid (cat "egress=" cls " caps=" caps))))))
+
+  ;; Look up and validate plugin-id against expected-caps in entries.
+  (def validate-plugin-egress
+      ((entries (list EgressEntry)) (plugin-id str) (expected-caps str)) -> EgressVerdict
+    (let ((found (lookup-egress-entry entries plugin-id)))
+      (if (null found)
+        (make-egressverdict nil "egress-missing" plugin-id "plugin missing egress manifest entry")
+        (validate-egress-entry (car found) expected-caps))))
+
+  ;; Validate internal invariants across every entry in entries.
+  (def validate-all-entries ((entries (list EgressEntry))) -> EgressVerdict
+    (if (null entries)
+      (make-egressverdict t "egress-ok" "" "all entries valid")
+      (let ((v (validate-egress-entry (car entries) "")))
+        (if (egressverdict-pass v)
+          (validate-all-entries (cdr entries))
+          v))))
+
+  ;; Check every plugin-id is present in entries with caps=none and zero egress.
+  (def- validate-ids-loop ((entries (list EgressEntry)) (plugin-ids (list str))) -> EgressVerdict
+    (if (null plugin-ids)
+      (make-egressverdict t "egress-ok" "" "all plugins verified")
+      (let ((v (validate-plugin-egress entries (car plugin-ids) "none")))
+        (if (egressverdict-pass v)
+          (validate-ids-loop entries (cdr plugin-ids))
+          v))))
+
+  ;; Validate every manifest entry AND verify all plugin-ids are covered with zero egress.
+  (def validate-manifest-for-plugins
+      ((entries (list EgressEntry)) (plugin-ids (list str))) -> EgressVerdict
+    (let ((all-v (validate-all-entries entries)))
+      (if (not (egressverdict-pass all-v))
+        all-v
+        (validate-ids-loop entries plugin-ids))))
+
+  ;; Count entries whose egress class emits zero outbound network traffic.
+  (def- count-zero-loop ((entries (list EgressEntry)) (acc i64)) -> i64
+    (if (null entries)
+      acc
+      (let ((inc (if (zero-egress-class-p (egressentry-egress-class (car entries))) 1 0)))
+        (count-zero-loop (cdr entries) (fx+ acc inc)))))
+
+  ;; Return the count of zero-egress entries in entries.
+  (def count-zero-egress ((entries (list EgressEntry))) -> i64
+    (count-zero-loop entries 0))
+
+  ;; Return true when entries is non-empty and every entry is zero-egress.
+  (def all-zero-egress-p ((entries (list EgressEntry))) -> bool
+    (and (not (null entries))
+         (fx= (count-zero-egress entries) (len entries)))))

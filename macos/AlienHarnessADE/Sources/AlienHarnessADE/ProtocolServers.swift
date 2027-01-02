@@ -634,6 +634,49 @@ public final class DualProtocolRouter: @unchecked Sendable {
         return (rb.getTrajectory(limit), false)
       }
       return (jsonString(["ok": true, "turns": 0, "events": [] as [Any]]), false)
+    case "ade_interrupt_control":
+      let action = ((args["action"] as? String) ?? "status").lowercased()
+      let paneId = (args["paneId"] as? String) ?? "chat"
+      let reason = (args["reason"] as? String) ?? "explicit-halt"
+      let confirmedSafe = (args["confirmedSafe"] as? Bool) ?? false
+      let plannerState = (args["plannerState"] as? String) ?? "idle"
+      let nowMs = args["nowMs"] as? Int
+      switch action {
+      case "status":
+        let st = agulKernel.interruptStatus()
+        var out = st.toDictionary()
+        out["ok"] = true
+        return (jsonString(out), false)
+      case "esc":
+        let st = agulKernel.interruptEsc(paneId: paneId, nowMs: nowMs)
+        var out = st.toDictionary()
+        out["ok"] = true
+        return (jsonString(out), false)
+      case "halt":
+        let st = agulKernel.interruptHalt(paneId: paneId, reason: reason)
+        var out = st.toDictionary()
+        out["ok"] = true
+        return (jsonString(out), false)
+      case "reset":
+        let st = agulKernel.interruptReset(confirmedSafe: confirmedSafe)
+        var out = st.toDictionary()
+        out["ok"] = (st.phase == "armed")
+        return (jsonString(out), st.phase != "armed")
+      case "check":
+        let chk = agulKernel.interruptCheck(paneId: paneId, plannerState: plannerState)
+        var out = chk.state.toDictionary()
+        out["ok"] = true
+        out["allowed"] = chk.allowed
+        out["allPanesBlocked"] = chk.allPanesBlocked
+        out["paneId"] = paneId
+        out["plannerState"] = plannerState
+        return (jsonString(out), !chk.allowed)
+      default:
+        return (jsonString(["ok": false, "error": "Unknown action: \(action). Use status|esc|halt|reset|check"]), true)
+      }
+    case "ade_egress_audit":
+      let audit = agulKernel.egressAudit()
+      return (audit.rawJson, !audit.ok)
     default:
       if ADEDevTools.readOnlyTools.contains(name), let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
       return ("Unknown tool: \(name)", true)
@@ -954,6 +997,30 @@ public final class DualProtocolRouter: @unchecked Sendable {
       "inputSchema": [
         "type": "object",
         "properties": ["limit": ["type": "integer"]],
+      ],
+    ],
+    [
+      "name": "ade_interrupt_control",
+      "description": "Inspect or control the Pure-Alien hard-stop interrupt latch across all 13 ADE panes (double-Esc <= 800 ms, halt, confirmed reset, dispatch check).",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": ["type": "string", "description": "status | esc | halt | reset | check"],
+          "paneId": ["type": "string"],
+          "reason": ["type": "string"],
+          "confirmedSafe": ["type": "boolean"],
+          "plannerState": ["type": "string"],
+          "nowMs": ["type": "integer"],
+        ],
+        "required": ["action"],
+      ],
+    ],
+    [
+      "name": "ade_egress_audit",
+      "description": "Return full capability + data-egress manifest, validation status, runtime paths, and --caps none zero-egress proof.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [:] as [String: Any],
       ],
     ],
     ] + ADEDevTools.readOnlySchema

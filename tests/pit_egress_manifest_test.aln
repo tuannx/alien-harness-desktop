@@ -1,0 +1,125 @@
+;;; tests/pit_egress_manifest_test.aln -- Mutation-hardened tests for egress_manifest.aln.
+
+(import egress_manifest :as em)
+
+;; Assert condition ok, printing msg on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two integers are equal.
+(def- assert-int ((got i64) (want i64) (msg str)) -> bool !io
+  (assert-true (fx= got want) (cat msg ": got=" (str got) " want=" (str want))))
+
+;; Assert verdict fields match expected values.
+(def- assert-v
+    ((v em/EgressVerdict) (pass bool) (rule str) (pid str) (reason str)) -> bool !io
+  (and (assert-true (if pass (em/egressverdict-pass v) (not (em/egressverdict-pass v)))
+                    (cat "pass for " rule))
+       (assert-true (equal (em/egressverdict-rule v) rule)
+                    (cat "rule got=" (em/egressverdict-rule v) " want=" rule))
+       (assert-true (equal (em/egressverdict-plugin-id v) pid)
+                    (cat "pid got=" (em/egressverdict-plugin-id v) " want=" pid))
+       (assert-true (equal (em/egressverdict-reason v) reason)
+                    (cat "reason got=" (em/egressverdict-reason v) " want=" reason))))
+
+;; Canonical list of all 15 plugins shipped in src/plugins/.
+(def- shipped-plugin-ids () -> (list str)
+  (list "desktop_ir" "action_cards" "chunked_list" "command_palette"
+        "goal_driver" "plugin_registry" "model_registry" "session_sync"
+        "protocol_gateway" "grailguard" "automation_scheduler"
+        "trajectory_review" "dev_gate" "interrupt_guard" "egress_manifest"))
+
+;; Test class predicates exhaustively.
+(def- test-class-preds () -> bool !io
+  (and (assert-true (em/valid-egress-class-p "none") "none valid")
+       (assert-true (em/valid-egress-class-p "local-only") "local-only valid")
+       (assert-true (em/valid-egress-class-p "loopback") "loopback valid")
+       (assert-true (em/valid-egress-class-p "opt-in-cloud") "opt-in-cloud valid")
+       (assert-true (not (em/valid-egress-class-p "")) "empty invalid")
+       (assert-true (not (em/valid-egress-class-p "telemetry")) "telemetry invalid")
+       (assert-true (em/zero-egress-class-p "none") "none zero")
+       (assert-true (em/zero-egress-class-p "local-only") "local-only zero")
+       (assert-true (not (em/zero-egress-class-p "loopback")) "loopback non-zero")
+       (assert-true (not (em/zero-egress-class-p "opt-in-cloud")) "cloud non-zero")))
+
+;; Test default manifest covers all 15 plugins and is 100% zero-egress.
+(def- test-default-manifest () -> bool !io
+  (let* ((m (em/default-egress-manifest))
+         (rp (em/default-runtime-paths))
+         (ids (shipped-plugin-ids))
+         (v (em/validate-manifest-for-plugins m ids))
+         (found-ig (em/lookup-egress-entry m "interrupt_guard"))
+         (found-missing (em/lookup-egress-entry m "nonexistent")))
+    (and (assert-int (len m) 15 "15 plugin entries")
+         (assert-int (em/count-zero-egress m) 15 "15 zero-egress entries")
+         (assert-true (em/all-zero-egress-p m) "all zero egress")
+         (assert-true (not (em/all-zero-egress-p nil)) "empty not all zero")
+         (assert-int (len rp) 3 "3 runtime paths")
+         (assert-int (em/count-zero-egress rp) 1 "1 local-only runtime path")
+         (assert-true (not (em/all-zero-egress-p rp)) "runtime paths include cloud/loopback")
+         (assert-true (not (null found-ig)) "interrupt_guard found")
+         (assert-true (equal (em/egressentry-destination (car found-ig)) "local-memory") "dest")
+         (assert-true (equal (em/egressentry-route (car found-ig)) "in-process") "route")
+         (assert-true (null found-missing) "missing returns nil")
+         (assert-v v t "egress-ok" "" "all plugins verified")
+         (assert-v (em/validate-all-entries rp) t "egress-ok" "" "all entries valid"))))
+
+;; Test every validator failure path (missing, unknown, incomplete, cap-mismatch).
+(def- test-validation-rules () -> bool !io
+  (let ((e-no-id (em/make-egressentry "" "none" "none" "local" "in-proc" "ok"))
+        (e-unknown (em/make-egressentry "p1" "net" "mystery" "x" "y" "z"))
+        (e-no-dst (em/make-egressentry "p2" "none" "none" "" "in-proc" "ok"))
+        (e-no-rt (em/make-egressentry "p3" "none" "none" "local" "" "ok"))
+        (e-no-disc (em/make-egressentry "p4" "none" "none" "local" "in-proc" ""))
+        (e-cap-cloud (em/make-egressentry "p5" "none" "opt-in-cloud" "api" "https" "bad"))
+        (e-cap-loop (em/make-egressentry "p6" "none" "loopback" "127.0.0.1" "tcp" "bad"))
+        (e-local-none (em/make-egressentry "p7" "none" "local-only" "disk" "fs" "ok"))
+        (e-net-cloud (em/make-egressentry "p8" "net" "opt-in-cloud" "api" "https" "opt-in"))
+        (m (em/default-egress-manifest)))
+    (and (assert-v (em/validate-egress-entry e-no-id "") nil "egress-missing" ""
+                   "entry missing plugin-id")
+         (assert-v (em/validate-egress-entry e-unknown "") nil "egress-unknown" "p1"
+                   "unknown egress class: mystery")
+         (assert-v (em/validate-egress-entry e-no-dst "") nil "egress-unknown" "p2"
+                   "incomplete egress disclosure fields")
+         (assert-v (em/validate-egress-entry e-no-rt "") nil "egress-unknown" "p3"
+                   "incomplete egress disclosure fields")
+         (assert-v (em/validate-egress-entry e-no-disc "") nil "egress-unknown" "p4"
+                   "incomplete egress disclosure fields")
+         (assert-v (em/validate-egress-entry e-cap-cloud "") nil "egress-cap-mismatch" "p5"
+                   "caps=none cannot declare egress=opt-in-cloud")
+         (assert-v (em/validate-egress-entry e-cap-loop "") nil "egress-cap-mismatch" "p6"
+                   "caps=none cannot declare egress=loopback")
+         (assert-v (em/validate-egress-entry e-local-none "none") t "egress-ok" "p7"
+                   "egress=local-only caps=none")
+         (assert-v (em/validate-egress-entry e-net-cloud "net") t "egress-ok" "p8"
+                   "egress=opt-in-cloud caps=net")
+         (assert-v (em/validate-egress-entry e-net-cloud "none") nil "egress-cap-mismatch" "p8"
+                   "expected caps=none got caps=net")
+         (assert-v (em/validate-plugin-egress m "ghost_plugin" "none") nil "egress-missing"
+                   "ghost_plugin" "plugin missing egress manifest entry")
+         (assert-v (em/validate-plugin-egress m "grailguard" "net") nil "egress-cap-mismatch"
+                   "grailguard" "expected caps=net got caps=none")
+         (assert-v (em/validate-plugin-egress m "grailguard" "none") t "egress-ok"
+                   "grailguard" "egress=none caps=none"))))
+
+;; Test manifest-level failure propagation when an entry is corrupt or a plugin is missing.
+(def- test-manifest-failures () -> bool !io
+  (let* ((bad-list (cons (em/make-egressentry "evil" "none" "opt-in-cloud" "ext" "https" "leak")
+                         (em/default-egress-manifest)))
+         (v-bad (em/validate-manifest-for-plugins bad-list (shipped-plugin-ids)))
+         (v-miss (em/validate-manifest-for-plugins (em/default-egress-manifest)
+                                                   (cons "unlisted_mod" (shipped-plugin-ids))))
+         (v-empty-entries (em/validate-all-entries nil)))
+    (and (assert-v v-bad nil "egress-cap-mismatch" "evil"
+                   "caps=none cannot declare egress=opt-in-cloud")
+         (assert-v v-miss nil "egress-missing" "unlisted_mod"
+                   "plugin missing egress manifest entry")
+         (assert-v v-empty-entries t "egress-ok" "" "all entries valid"))))
+
+;; Run all egress_manifest test suites.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-class-preds) (test-default-manifest)
+           (test-validation-rules) (test-manifest-failures))
+    (progn (print "[PASS] egress_manifest") 0)
+    1))

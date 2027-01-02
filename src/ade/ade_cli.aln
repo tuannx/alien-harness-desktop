@@ -18,6 +18,8 @@
 (import grailguard :as gg)
 (import automation_scheduler :as sch)
 (import trajectory_review :as tr)
+(import interrupt_guard :as ig)
+(import egress_manifest :as em)
 (import agul_desktop.alien_harness_desktop :as ir)
 (import json :as js)
 (import sh :as sh)
@@ -158,7 +160,19 @@
          (sch-ok (and (car (sch/validate-schedule (sch/make-schedulespec "w1" "Weekly" "0 17 * * 5" "Run /cost" t 0 0)))
                       (sch/schedule-due-p (sch/make-schedulespec "w1" "Weekly" "0 * * * *" "Run /cost" t 10 60) 70)))
          (tr-ok (and (fx= (tr/diffstats-added (tr/parse-unified-diff-stats "diff --git a/x b/x\n+a\n-b")) 1)
-                     (eq (tr/classify-trace-lane "thinking") 'model))))
+                     (eq (tr/classify-trace-lane "thinking") 'model)))
+         (ig-s1 (ig/interrupt-on-esc (ig/make-armed-state) 1000 1 "chat"))
+         (ig-s2 (ig/interrupt-on-esc ig-s1 1500 2 "chat"))
+         (ig-ok (and (ig/dispatch-allowed-p (ig/make-armed-state) "chat" 'idle 0)
+                     (ig/all-panes-blocked-p ig-s2 'executing 2)
+                     (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 nil)) 'halted)
+                     (eq (ig/interruptstate-phase (ig/interrupt-reset ig-s2 t)) 'armed)))
+         (em-m (em/default-egress-manifest))
+         (em-ok (and (fx= (len em-m) 15)
+                     (em/all-zero-egress-p em-m)
+                     (em/egressverdict-pass (em/validate-all-entries em-m))
+                     (equal (em/egressverdict-rule (em/validate-plugin-egress em-m "missing" "none"))
+                            "egress-missing"))))
     (and (car c1)
          (eq (ac/actioncard-status (cdr c1)) 'approved)
          (fx= (cl/chunkwindow-total-height-px win) 3200000)
@@ -171,7 +185,9 @@
          ev-ok
          gg-ok
          sch-ok
-         tr-ok)))
+         tr-ok
+         ig-ok
+         em-ok)))
 
 ;; Validate newline-delimited JSON RPC response output contains get_state and get_commands
 ;; and confirms the requested provider/model in strict JSON output.
@@ -222,7 +238,7 @@
         (print (cat "[PASS] rpc-smoke: harness=" harness
                     " model=" provider "/" model
                     " bytes=" (str (len out))
-                    " leaf_plugins=12/12"))
+                    " leaf_plugins=14/14"))
         0)
       (progn
         (print-err (cat "[FAIL] rpc-smoke: rc=" (str rc)
@@ -283,10 +299,10 @@
     (print (cat "[PASS] emit-ir: " out-path " (" (str (len ir)) " bytes, pure-alien)"))
     0))
 
-;; Verify all 17 Pure-Alien AGUL Desktop JSONL kernel ops.
+;; Verify all 24 Pure-Alien AGUL Desktop JSONL kernel ops.
 (def- cmd-kernel-smoke () -> i64 !io
   (if (ak/run-kernel-self-check)
-    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=17/17") 0)
+    (progn (print "[PASS] kernel-smoke: engine=agul-desktop-pure-alien ops=24/24") 0)
     (progn (print-err "[FAIL] kernel-smoke failed") 1)))
 
 ;; CLI entrypoint dispatching --check-spec, --emit-ir, --serve-kernel, --kernel-smoke, --rpc-smoke, --acp-smoke, and --bench.
