@@ -676,11 +676,10 @@ private final class MockOpenAISseServer: @unchecked Sendable {
   }
 }
 
-@main
-enum AlienHarnessADEntry {
+public enum AlienHarnessADEntry {
   private static let defaultHarness = HarnessRpcClient.defaultHarnessBinaryPath()
 
-  static func main() {
+  public static func main() {
     let args = CommandLine.arguments
     let workspace = flagValue("--workspace", in: args) ?? FileManager.default.currentDirectoryPath
     let explicitHarness = flagValue("--harness", in: args)
@@ -787,8 +786,10 @@ enum AlienHarnessADEntry {
         exit(await ADEVitalsSmoke.run(
           harnessPath: explicitHarness ?? defaultHarness, workspace: workspace, snapshotPath: flagValue("--snapshot", in: args)))
       }
-      NSApplication.shared.setActivationPolicy(.prohibited)
-      NSApplication.shared.run()
+      MainActor.assumeIsolated {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        NSApplication.shared.run()
+      }
     }
 
     if args.contains("--export-ade-config") {

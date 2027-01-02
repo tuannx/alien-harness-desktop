@@ -20,7 +20,7 @@ PLUGIN_SRCS := $(patsubst %,src/plugins/%.aln,$(PLUGINS))
 TEST_SRCS := $(patsubst %,tests/pit_%_test.aln,$(PLUGINS))
 HANDWRITTEN_ALN := $(PLUGIN_SRCS) $(TEST_SRCS) $(AGUL_SRCS) $(AGUL_TESTS) src/ade/ade_cli.aln src/ade/ade_touch_ui.aln
 
-.PHONY: all sync-agul agul-emit sync-models fmt-check check test pit touch-emit swift-build macos-app e2e bench verify clean
+.PHONY: all sync-agul agul-emit sync-models fmt-check check test pit touch-emit swift-test swift-build macos-app e2e bench verify clean
 
 all: agul-emit sync-models check test touch-emit e2e swift-build macos-app
 
@@ -108,6 +108,9 @@ touch-emit:
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) $(ALIEN_DIR)/examples/touch/emit_swift.aln src/ade/ade_touch_ui.aln --out build/touch-swift-headless --app-name AlienHarnessADETouch --mode eject --headless --release --force
 	cd build/touch-swift-headless && swift build
 	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) $(ALIEN_DIR)/examples/touch/emit_swift.aln src/ade/ade_touch_ui.aln --out macos/AlienHarnessADE/Sources/AlienHarnessADECore/AlienHarnessADETouchGenerated.swift --app-name AlienHarnessADETouch --mode codegen --release --force
+
+swift-test:
+	cd macos/AlienHarnessADE && swift test -j 4
 
 swift-build:
 	cd macos/AlienHarnessADE && swift build -c release

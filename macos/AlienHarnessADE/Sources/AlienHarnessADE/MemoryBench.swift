@@ -91,25 +91,29 @@ enum ADEMemoryBench {
   }
 
   private static func feedTurn(_ client: HarnessRpcClient, _ t: Int) {
-    client.sendPrompt("bench prompt \(t)")
-    emit(client, ["type": "message_start", "message": ["role": "assistant"]])
-    let think = (0..<30).map { "Reasoning step \($0) of turn \(t): inspect module and compare results." }.joined(separator: "\n")
-    emit(client, ["type": "message_update", "assistantMessageEvent": ["type": "thinking_delta", "delta": think]])
-    emit(client, ["type": "tool_execution_start", "toolName": "read", "toolCallId": "c\(t)", "args": ["path": "src/file\(t).aln"]])
-    let out = String(repeating: "line of tool output for turn \(t)\n", count: 60)
-    emit(client, ["type": "tool_execution_end", "toolName": "read", "toolCallId": "c\(t)", "result": ["content": [["text": out]]]])
-    let body = (0..<12).map { "- **Item \($0)** of turn \(t): `symbol_\($0)` was checked and the result is recorded here." }.joined(separator: "\n")
-    let text = "## Turn \(t)\n\n\(body)\n\n```bash\necho turn-\(t)\n```\n"
-    emit(client, ["type": "message_update", "assistantMessageEvent": ["type": "text_delta", "delta": text]])
-    emit(client, ["type": "agent_end"])
+    autoreleasepool {
+      client.sendPrompt("bench prompt \(t)")
+      emit(client, ["type": "message_start", "message": ["role": "assistant"]])
+      let think = (0..<30).map { "Reasoning step \($0) of turn \(t): inspect module and compare results." }.joined(separator: "\n")
+      emit(client, ["type": "message_update", "assistantMessageEvent": ["type": "thinking_delta", "delta": think]])
+      emit(client, ["type": "tool_execution_start", "toolName": "read", "toolCallId": "c\(t)", "args": ["path": "src/file\(t).aln"]])
+      let out = String(repeating: "line of tool output for turn \(t)\n", count: 60)
+      emit(client, ["type": "tool_execution_end", "toolName": "read", "toolCallId": "c\(t)", "result": ["content": [["text": out]]]])
+      let body = (0..<12).map { "- **Item \($0)** of turn \(t): `symbol_\($0)` was checked and the result is recorded here." }.joined(separator: "\n")
+      let text = "## Turn \(t)\n\n\(body)\n\n```bash\necho turn-\(t)\n```\n"
+      emit(client, ["type": "message_update", "assistantMessageEvent": ["type": "text_delta", "delta": text]])
+      emit(client, ["type": "agent_end"])
+    }
   }
 
   private static func transcriptDigest(_ client: HarnessRpcClient) -> (count: Int, sha: String) {
     var count = 0
     var h = SHA256()
     let complete = client.forEachMessage { m in
-      count += 1
-      h.update(data: Data("\(m.role)|\(m.content)|\(m.reasoning)|\(m.toolCalls.map { $0.id + $0.status + $0.output }.joined())\n".utf8))
+      autoreleasepool {
+        count += 1
+        h.update(data: Data("\(m.role)|\(m.content)|\(m.reasoning)|\(m.toolCalls.map { $0.id + $0.status + $0.output }.joined())\n".utf8))
+      }
     }
     return (complete ? count : -1, h.finalize().map { String(format: "%02x", $0) }.joined())
   }

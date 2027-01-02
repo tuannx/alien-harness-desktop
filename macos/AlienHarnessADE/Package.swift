@@ -13,10 +13,22 @@ let package = Package(
       path: "Sources/AlienHarnessADECore",
       swiftSettings: [.swiftLanguageMode(.v6)]
     ),
-    .executableTarget(
-      name: "AlienHarnessADE",
+    .target(
+      name: "AlienHarnessADELib",
       dependencies: ["AlienHarnessADECore"],
       path: "Sources/AlienHarnessADE",
+      swiftSettings: [.swiftLanguageMode(.v6)]
+    ),
+    .executableTarget(
+      name: "AlienHarnessADE",
+      dependencies: ["AlienHarnessADELib"],
+      path: "Sources/AlienHarnessADEApp",
+      swiftSettings: [.swiftLanguageMode(.v6)]
+    ),
+    .testTarget(
+      name: "AlienHarnessADETests",
+      dependencies: ["AlienHarnessADELib", "AlienHarnessADECore"],
+      path: "Tests/AlienHarnessADETests",
       swiftSettings: [.swiftLanguageMode(.v6)]
     )
   ]

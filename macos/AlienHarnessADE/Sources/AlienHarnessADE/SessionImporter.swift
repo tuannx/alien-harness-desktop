@@ -475,7 +475,7 @@ public enum SessionScanner {
     return ISO8601DateFormatter().date(from: raw)
   }
 
-  private static func parseIsoFast(_ raw: String) -> Date? {
+  static func parseIsoFast(_ raw: String) -> Date? {
     let bytes = Array(raw.utf8)
     let n = bytes.count
     guard n >= 20, bytes[4] == 45, bytes[7] == 45, (bytes[10] == 84 || bytes[10] == 32),
