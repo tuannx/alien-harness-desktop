@@ -1,0 +1,305 @@
+{
+  "benchmarks": {
+    "cli_acp_smoke": {
+      "command": [
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop/build/alien-harness-desktop",
+        "--acp-smoke",
+        "--harness",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness",
+        "--workspace",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop"
+      ],
+      "evidence_kind": "measured_local",
+      "not_a_real_model_run": true,
+      "samples": [
+        {
+          "peak_rss_bytes": 7847936,
+          "peak_rss_mib": 7.484,
+          "rc": 0,
+          "wall_ms": 58.22
+        },
+        {
+          "peak_rss_bytes": 7880704,
+          "peak_rss_mib": 7.516,
+          "rc": 0,
+          "wall_ms": 53.98
+        },
+        {
+          "peak_rss_bytes": 7864320,
+          "peak_rss_mib": 7.5,
+          "rc": 0,
+          "wall_ms": 54.3
+        }
+      ],
+      "summary": {
+        "all_ok": true,
+        "peak_rss_mib_max": 7.516,
+        "peak_rss_mib_median": 7.5,
+        "runs": 3,
+        "wall_ms_max": 58.22,
+        "wall_ms_median": 54.3,
+        "wall_ms_min": 53.98
+      }
+    },
+    "cli_bench_kernel": {
+      "command": [
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop/build/alien-harness-desktop",
+        "--bench"
+      ],
+      "evidence_kind": "measured_local",
+      "not_a_real_model_run": true,
+      "samples": [
+        {
+          "peak_rss_bytes": 6897664,
+          "peak_rss_mib": 6.578,
+          "rc": 0,
+          "wall_ms": 13.33
+        },
+        {
+          "peak_rss_bytes": 6897664,
+          "peak_rss_mib": 6.578,
+          "rc": 0,
+          "wall_ms": 10.67
+        },
+        {
+          "peak_rss_bytes": 6897664,
+          "peak_rss_mib": 6.578,
+          "rc": 0,
+          "wall_ms": 10.15
+        }
+      ],
+      "summary": {
+        "all_ok": true,
+        "peak_rss_mib_max": 6.578,
+        "peak_rss_mib_median": 6.578,
+        "runs": 3,
+        "wall_ms_max": 13.33,
+        "wall_ms_median": 10.67,
+        "wall_ms_min": 10.15
+      }
+    },
+    "cli_check_spec": {
+      "command": [
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop/build/alien-harness-desktop",
+        "--check-spec"
+      ],
+      "evidence_kind": "measured_local",
+      "not_a_real_model_run": true,
+      "samples": [
+        {
+          "peak_rss_bytes": 2736128,
+          "peak_rss_mib": 2.609,
+          "rc": 0,
+          "wall_ms": 6.63
+        },
+        {
+          "peak_rss_bytes": 2736128,
+          "peak_rss_mib": 2.609,
+          "rc": 0,
+          "wall_ms": 7.08
+        },
+        {
+          "peak_rss_bytes": 2736128,
+          "peak_rss_mib": 2.609,
+          "rc": 0,
+          "wall_ms": 7.95
+        }
+      ],
+      "summary": {
+        "all_ok": true,
+        "peak_rss_mib_max": 2.609,
+        "peak_rss_mib_median": 2.609,
+        "runs": 3,
+        "wall_ms_max": 7.95,
+        "wall_ms_median": 7.08,
+        "wall_ms_min": 6.63
+      }
+    },
+    "cli_kernel_smoke": {
+      "command": [
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop/build/alien-harness-desktop",
+        "--kernel-smoke"
+      ],
+      "evidence_kind": "measured_local",
+      "not_a_real_model_run": true,
+      "samples": [
+        {
+          "peak_rss_bytes": 3211264,
+          "peak_rss_mib": 3.062,
+          "rc": 0,
+          "wall_ms": 7.45
+        },
+        {
+          "peak_rss_bytes": 3211264,
+          "peak_rss_mib": 3.062,
+          "rc": 0,
+          "wall_ms": 8.34
+        },
+        {
+          "peak_rss_bytes": 3211264,
+          "peak_rss_mib": 3.062,
+          "rc": 0,
+          "wall_ms": 8.26
+        }
+      ],
+      "summary": {
+        "all_ok": true,
+        "peak_rss_mib_max": 3.062,
+        "peak_rss_mib_median": 3.062,
+        "runs": 3,
+        "wall_ms_max": 8.34,
+        "wall_ms_median": 8.26,
+        "wall_ms_min": 7.45
+      }
+    },
+    "cli_rpc_smoke": {
+      "command": [
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop/build/alien-harness-desktop",
+        "--rpc-smoke",
+        "--harness",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness",
+        "--workspace",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop"
+      ],
+      "evidence_kind": "measured_local",
+      "not_a_real_model_run": true,
+      "samples": [
+        {
+          "peak_rss_bytes": 7012352,
+          "peak_rss_mib": 6.688,
+          "rc": 0,
+          "wall_ms": 42.53
+        },
+        {
+          "peak_rss_bytes": 6963200,
+          "peak_rss_mib": 6.641,
+          "rc": 0,
+          "wall_ms": 37.65
+        },
+        {
+          "peak_rss_bytes": 7077888,
+          "peak_rss_mib": 6.75,
+          "rc": 0,
+          "wall_ms": 36.84
+        }
+      ],
+      "summary": {
+        "all_ok": true,
+        "peak_rss_mib_max": 6.75,
+        "peak_rss_mib_median": 6.688,
+        "runs": 3,
+        "wall_ms_max": 42.53,
+        "wall_ms_median": 37.65,
+        "wall_ms_min": 36.84
+      }
+    },
+    "swift_smoke_protocols": {
+      "command": [
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop/macos/AlienHarnessADE/.build/release/AlienHarnessADE",
+        "--smoke-protocols",
+        "--harness",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness",
+        "--workspace",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop"
+      ],
+      "evidence_kind": "measured_local",
+      "not_a_real_model_run": true,
+      "samples": [
+        {
+          "peak_rss_bytes": 17530880,
+          "peak_rss_mib": 16.719,
+          "rc": 0,
+          "wall_ms": 530.06
+        },
+        {
+          "peak_rss_bytes": 17530880,
+          "peak_rss_mib": 16.719,
+          "rc": 0,
+          "wall_ms": 497.34
+        },
+        {
+          "peak_rss_bytes": 17465344,
+          "peak_rss_mib": 16.656,
+          "rc": 0,
+          "wall_ms": 530.19
+        }
+      ],
+      "summary": {
+        "all_ok": true,
+        "peak_rss_mib_max": 16.719,
+        "peak_rss_mib_median": 16.719,
+        "runs": 3,
+        "wall_ms_max": 530.19,
+        "wall_ms_median": 530.06,
+        "wall_ms_min": 497.34
+      }
+    },
+    "swift_smoke_rpc": {
+      "command": [
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop/macos/AlienHarnessADE/.build/release/AlienHarnessADE",
+        "--smoke-rpc",
+        "--harness",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alienlang/alien-harness/build/alien-harness",
+        "--workspace",
+        "/Users/tonynguyen/.gemini/antigravity/scratch/alien-harness-desktop"
+      ],
+      "evidence_kind": "measured_local",
+      "not_a_real_model_run": true,
+      "samples": [
+        {
+          "peak_rss_bytes": 14155776,
+          "peak_rss_mib": 13.5,
+          "rc": 0,
+          "wall_ms": 607.49
+        },
+        {
+          "peak_rss_bytes": 14139392,
+          "peak_rss_mib": 13.484,
+          "rc": 0,
+          "wall_ms": 644.65
+        },
+        {
+          "peak_rss_bytes": 14188544,
+          "peak_rss_mib": 13.531,
+          "rc": 0,
+          "wall_ms": 618.34
+        }
+      ],
+      "summary": {
+        "all_ok": true,
+        "peak_rss_mib_max": 13.531,
+        "peak_rss_mib_median": 13.5,
+        "runs": 3,
+        "wall_ms_max": 644.65,
+        "wall_ms_median": 618.34,
+        "wall_ms_min": 607.49
+      }
+    }
+  },
+  "binaries": {
+    "AlienHarnessADE": {
+      "bytes": 10404032,
+      "path": "macos/AlienHarnessADE/.build/release/AlienHarnessADE"
+    },
+    "ade_touch_ui.ambc": {
+      "bytes": 7561,
+      "path": "build/ade_touch_ui.ambc"
+    },
+    "alien-harness-desktop": {
+      "bytes": 968520,
+      "path": "build/alien-harness-desktop"
+    }
+  },
+  "evidence_kind": "measured_local",
+  "git_sha": "1d7c22ae04",
+  "not_a_real_model_run": true,
+  "platform": {
+    "machine": "arm64",
+    "python": "3.9.6",
+    "release": "27.3.0",
+    "system": "Darwin"
+  },
+  "runs_per_command": 3,
+  "schema_version": "1.0",
+  "timestamp_utc": "2027-01-02T09:59:31Z"
+}
