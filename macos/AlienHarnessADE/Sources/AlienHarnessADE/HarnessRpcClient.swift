@@ -456,7 +456,6 @@ public final class HarnessRpcClient {
 
   /// Window hidden: keep only the newest messages in memory.
   public func park() {
-    guard !isParked else { return }
     isParked = true
     offload(keeping: Self.parkedKeep)
   }

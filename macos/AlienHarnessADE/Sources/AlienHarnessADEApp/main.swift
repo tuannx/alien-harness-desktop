@@ -1,0 +1,3 @@
+import AlienHarnessADELib
+
+AlienHarnessADEntry.main()

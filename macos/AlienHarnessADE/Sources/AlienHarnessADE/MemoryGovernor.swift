@@ -36,6 +36,8 @@ public final class ADEResourceGovernor {
 
   /// `modeOverride` (from --resource-mode) applies to this run only and is not saved.
   public init(client: HarnessRpcClient, configUrl: URL = ADEResourceGovernor.defaultConfigUrl, modeOverride: ADEResourceMode? = nil) {
+    URLCache.shared.memoryCapacity = 0
+    URLCache.shared.diskCapacity = 0
     self.client = client
     self.configUrl = configUrl
     var cfg = ADEResourceConfig.load(from: configUrl)
@@ -170,6 +172,7 @@ public final class ADEResourceGovernor {
   }
 
   private func release() {
+    URLCache.shared.removeAllCachedResponses()
     if isVisible {
       client.trimToRecent()
     } else {

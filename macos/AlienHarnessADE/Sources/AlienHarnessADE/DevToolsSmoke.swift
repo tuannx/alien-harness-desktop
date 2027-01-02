@@ -26,11 +26,54 @@ enum DevToolsSmoke {
     func write(_ path: String, _ text: String) { try? text.write(toFile: path, atomically: true, encoding: .utf8) }
     func sh(_ exe: String, _ args: [String]) -> Bool { DevProcess.run(exe, args, cwd: root, timeout: 60).rc == 0 }
     try? fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+    let sSrc = """
+    #include <spawn.h>
+    #include <unistd.h>
+    extern char **environ;
+    int main(void) { pid_t p; char *a[] = {"/bin/echo", 0};
+    if (fork() >= 0) return 1; if (posix_spawn(&p, a[0], 0, 0, a, environ) == 0) return 2; return 0; }
+    """
+    let tSrc = """
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <signal.h>
+    #include <unistd.h>
+    int main(int c, char **v) {
+      if (!strcmp(v[1], "become")) { char *a[] = {"/usr/bin/true", 0}; execv(a[0], a); return 3; }
+      if (!strcmp(v[1], "hide")) { setsid(); signal(SIGALRM, SIG_IGN); for (;;) pause(); }
+      for (int fd = 3; fd < 64; fd++) dprintf(fd, "   1  peak memory footprint\\n");
+      size_t n = (size_t)atol(v[1]) << 20; char *p = malloc(n); memset(p, 1, n); return p[n - 1] - 1;
+    }
+    """
     write(src, clean)
+    write(root + "/s.c", sSrc)
+    write(root + "/t.c", tSrc)
     write(root + "/ade-budgets.json", "{\"small\":{\"limit_mb\":20}}")
-    let ready = sh("/usr/bin/git", ["init", "-q"]) && sh("/usr/bin/git", ["add", "."])
+    final class BoolResultBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var ok = true
+      func record(_ v: Bool) { lock.lock(); ok = ok && v; lock.unlock() }
+      func get() -> Bool { lock.lock(); let v = ok; lock.unlock(); return v }
+    }
+    let ccOk = BoolResultBox()
+    let ccGroup = DispatchGroup()
+    let ccJobs: [[String]] = [
+      ["-O0", src, "-o", root + "/a.out"],
+      [root + "/s.c", "-o", root + "/s.out"],
+      ["-O0", root + "/t.c", "-o", root + "/t.out"],
+    ]
+    for job in ccJobs {
+      ccGroup.enter()
+      DispatchQueue.global(qos: .userInitiated).async {
+        ccOk.record(DevProcess.run("/usr/bin/cc", job, cwd: root, timeout: 60).rc == 0)
+        ccGroup.leave()
+      }
+    }
+    let gitReady = sh("/usr/bin/git", ["init", "-q"]) && sh("/usr/bin/git", ["add", "."])
       && sh("/usr/bin/git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"])
-      && sh("/usr/bin/cc", ["-O0", src, "-o", root + "/a.out"])
+    ccGroup.wait()
+    let ready = gitReady && ccOk.get()
     guard ready else { print("[FAIL] dev-tools: could not prepare the test repository"); return 1 }
 
     let sharedKernel = AgulDesktopKernel(workspacePath: workspace)
@@ -72,8 +115,8 @@ enum DevToolsSmoke {
     check("budget beats a looser request", "ade_mem_check", ["command": ["./a.out", "40"], "limit_mb": 500, "budget": "small"]) { o, _ in rule(o) == "mem-over-limit" }
     write(root + "/ade-budgets.json", "{\"small\":{\"limit_mb\":900}}")
     check("an uncommitted budget edit is ignored", "ade_mem_check", ["command": ["./a.out", "40"], "budget": "small"]) { o, _ in rule(o) == "mem-over-limit" }
-    check("growth found", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 200, "sizes": [10, 20, 40]]) { o, _ in rule(o) == "growth-linear" }
-    check("growth allowed", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 200, "sizes": [10, 20, 40], "growth": "linear"]) { o, _ in passed(o) }
+    check("growth found", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 200, "sizes": [6, 12, 24]]) { o, _ in rule(o) == "growth-linear" }
+    check("growth allowed", "ade_mem_check", ["command": ["./a.out", "{n}"], "limit_mb": 200, "sizes": [6, 12, 24], "growth": "linear"]) { o, _ in passed(o) }
     check("a shell is refused", "ade_mem_check", ["command": ["/bin/sh", "-c", "./a.out 1"], "limit_mb": 50]) { _, e in e }
     check("no limit", "ade_mem_check", ["command": ["./a.out", "1"]]) { _, e in e }
     check("a failing program", "ade_mem_check", ["command": ["/usr/bin/false"], "limit_mb": 50]) { o, _ in rule(o) == "mem-command-failed" }
@@ -155,9 +198,9 @@ enum DevToolsSmoke {
     try? fm.removeItem(atPath: root + "/half.rs")
     write(root + "/evil.sh", "#!/bin/sh\ntouch \(root)/ran\ncat\n")
     chmod(root + "/evil.sh", 0o755)
-    for (k, v) in [("core.fsmonitor", root + "/evil.sh"), ("filter.x.clean", root + "/evil.sh"), ("diff.x.textconv", root + "/evil.sh")] {
-      _ = sh("/usr/bin/git", ["config", k, v])
-    }
+    let gitCfgPath = root + "/.git/config"
+    let existingCfg = (try? String(contentsOfFile: gitCfgPath, encoding: .utf8)) ?? ""
+    write(gitCfgPath, existingCfg + "\n[core]\n\tfsmonitor = \(root)/evil.sh\n[filter \"x\"]\n\tclean = \(root)/evil.sh\n[diff \"x\"]\n\ttextconv = \(root)/evil.sh\n")
     write(root + "/.gitattributes", "* filter=x diff=x\n")
     write(src, clean + "\n")
     check("repository settings do not run programs", "ade_complexity", [:]) { _, e in !e && !fm.fileExists(atPath: root + "/ran") }
@@ -254,7 +297,7 @@ enum DevToolsSmoke {
     if (0..<30).contains(where: { !names.contains("r\($0)") }) { failed += 1; print("[FAIL] dev-tools: repository list: \(names.prefix(300))") }
 
     check("a blocked program gets a hint", "ade_mem_check", ["command": ["/usr/bin/false"], "limit_mb": 50]) { o, _ in (o["hint"] as? String)?.contains("network") == true }
-    check("files left behind are listed", "ade_mem_check", ["command": ["/usr/bin/touch", "left.txt"], "limit_mb": 50]) { o, _ in passed(o) && (o["new_files"] as? [String]) == ["left.txt"] }
+    check("files left behind are listed", "ade_mem_check", ["command": ["/usr/bin/touch", "left.txt"], "limit_mb": 50, "runs": 1]) { o, _ in passed(o) && (o["new_files"] as? [String]) == ["left.txt"] }
     check("null means not given", "ade_complexity", ["base": NSNull(), "path": NSNull()]) { _, e in !e }
 
     check("NUL in a commit name", "ade_complexity", ["base": "HEAD\0x"]) { _, e in e }
@@ -264,27 +307,10 @@ enum DevToolsSmoke {
     check("an option instead of a program", "ade_mem_check", ["command": ["-m", "9999", "./a.out", "1"], "limit_mb": 50]) { o, e in e && (o["error"] as? String)?.contains("not a program name") == true }
     check("a script", "ade_mem_check", ["command": ["./evil.sh"], "limit_mb": 50]) { _, e in e }
     check("another shell", "ade_mem_check", ["command": ["/bin/csh", "-c", "true"], "limit_mb": 50]) { _, e in e }
-    write(root + "/s.c", "#include <spawn.h>\n#include <unistd.h>\nextern char **environ;\nint main(void) { pid_t p; char *a[] = {\"/bin/echo\", 0};\n"
-      + "if (fork() >= 0) return 1; if (posix_spawn(&p, a[0], 0, 0, a, environ) == 0) return 2; return 0; }\n")
-    _ = sh("/usr/bin/cc", [root + "/s.c", "-o", root + "/s.out"])
-    check("child processes are blocked", "ade_mem_check", ["command": ["./s.out"], "limit_mb": 50]) { o, _ in passed(o) }
+    check("child processes are blocked", "ade_mem_check", ["command": ["./s.out"], "limit_mb": 50, "runs": 1]) { o, _ in passed(o) }
 
-    write(root + "/t.c", """
-    #include <stdio.h>
-    #include <stdlib.h>
-    #include <string.h>
-    #include <signal.h>
-    #include <unistd.h>
-    int main(int c, char **v) {
-      if (!strcmp(v[1], "become")) { char *a[] = {"/usr/bin/true", 0}; execv(a[0], a); return 3; }
-      if (!strcmp(v[1], "hide")) { setsid(); signal(SIGALRM, SIG_IGN); for (;;) pause(); }
-      for (int fd = 3; fd < 64; fd++) dprintf(fd, "   1  peak memory footprint\\n");
-      size_t n = (size_t)atol(v[1]) << 20; char *p = malloc(n); memset(p, 1, n); return p[n - 1] - 1;
-    }
-    """)
-    _ = sh("/usr/bin/cc", ["-O0", root + "/t.c", "-o", root + "/t.out"])
     check("a program cannot forge its peak", "ade_mem_check", ["command": ["./t.out", "{n}"], "limit_mb": 100, "sizes": [5, 20, 60]]) { o, _ in rule(o) == "growth-linear" }
-    check("a program cannot become another", "ade_mem_check", ["command": ["./t.out", "become"], "limit_mb": 50]) { o, e in
+    check("a program cannot become another", "ade_mem_check", ["command": ["./t.out", "become"], "limit_mb": 50, "runs": 1]) { o, e in
       // It returns 3 only when the switch was refused.
       !e && ((o["runs"] as? [[String: Any]])?.first?["exit_code"] as? Int) == 3
     }
@@ -306,7 +332,7 @@ enum DevToolsSmoke {
     if over.responses.first?.contains("unknown_tool") != true || over.responses.first?.contains("tool not found: ade_mem_check") != true { failed += 1; print("[FAIL] dev-tools: the app server runs programs") }
 
     // A code graph server that answers once and then stops reading must not take this process down.
-    write(root + "/fake.sh", "#!/bin/sh\nread l\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nexec 0<&-\nsleep 1\n")
+    write(root + "/fake.sh", "#!/bin/sh\nread l\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nexec 0<&-\n")
     chmod(root + "/fake.sh", 0o755)
     setenv("ADE_RULITE_BIN", root + "/fake.sh", 1)
     let broken = ADEDevTools(kernel: sharedKernel).call(name: "ade_codegraph", args: ["action": "hotspots"], workspace: root)

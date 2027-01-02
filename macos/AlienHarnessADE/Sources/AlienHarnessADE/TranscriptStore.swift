@@ -59,8 +59,11 @@ final class TranscriptStore {
     var next = count
     while i < messages.endIndex {
       let end = min(messages.endIndex, i + Self.pageSize)
-      guard let raw = try? JSONEncoder().encode(Array(messages[i..<end])),
-            let packed = try? (raw as NSData).compressed(using: .lzfse) as Data else { return false }
+      let packed: Data? = autoreleasepool {
+        guard let raw = try? JSONEncoder().encode(Array(messages[i..<end])) else { return nil }
+        return try? (raw as NSData).compressed(using: .lzfse) as Data
+      }
+      guard let packed else { return false }
       added.append(Page(first: next, count: end - i, place: .memory(packed)))
       memoryBytes += packed.count
       next += end - i
@@ -79,9 +82,14 @@ final class TranscriptStore {
     var out: [ADEChatMessage] = []
     out.reserveCapacity(r.count)
     for p in pages where p.first < r.upperBound && p.first + p.count > r.lowerBound {
-      guard let packed = data(of: p),
-            let raw = try? (packed as NSData).decompressed(using: .lzfse) as Data,
-            let all = try? JSONDecoder().decode([ADEChatMessage].self, from: raw), all.count == p.count else { return nil }
+      let all: [ADEChatMessage]? = autoreleasepool {
+        guard let packed = data(of: p),
+              let raw = try? (packed as NSData).decompressed(using: .lzfse) as Data,
+              let decoded = try? JSONDecoder().decode([ADEChatMessage].self, from: raw),
+              decoded.count == p.count else { return nil }
+        return decoded
+      }
+      guard let all else { return nil }
       out.append(contentsOf: all[max(0, r.lowerBound - p.first)..<min(p.count, r.upperBound - p.first)])
     }
     return out
