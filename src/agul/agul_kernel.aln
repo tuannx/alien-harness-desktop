@@ -885,7 +885,7 @@
           (r36 (handle-kernel-line "{\"id\":\"36\",\"op\":\"ckpt_compare\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":3,\"c1.bytesEstimate\":250,\"fromId\":\"c1\",\"toId\":\"c2\"}"))
           (r37 (handle-kernel-line "{\"id\":\"37\",\"op\":\"dtd_decide\",\"action\":\"delete\",\"target\":\"the old files\",\"ambiguity\":\"ambiguous\"}"))
           (r38 (handle-kernel-line "{\"id\":\"38\",\"op\":\"dtd_eval_rules\",\"action\":\"read\",\"target\":\"/home/u/.ssh/id_rsa\",\"ambiguity\":\"explicit\",\"ruleCount\":1,\"r0\":\"credential|*|allow|bad-allow\"}"))
-          (r39 (handle-kernel-line "{\"id\":\"39\",\"op\":\"dtd_eval_hook\",\"phase\":\"PreToolUse\",\"action\":\"read\",\"target\":\"src/a.aln\",\"ambiguity\":\"explicit\"}")
+          (r39 (handle-kernel-line "{\"id\":\"39\",\"op\":\"dtd_eval_hook\",\"phase\":\"PreToolUse\",\"action\":\"read\",\"target\":\"src/a.aln\",\"ambiguity\":\"explicit\"}"))
           (r40 (handle-kernel-line "{\"id\":\"40\",\"op\":\"rules_glob\",\"pattern\":\"src/**/*.aln\",\"path\":\"src/plugins/rule_engine.aln\"}"))
           (r41 (handle-kernel-line "{\"id\":\"41\",\"op\":\"rules_policy_hash\"}"))
           (r42 (handle-kernel-line "{\"id\":\"42\",\"op\":\"rules_resolve\",\"path\":\"src/plugins/x.aln\"}"))
@@ -943,7 +943,7 @@
            (fx>= (string-find r38 "\"decision\":\"deny\"" 0) 0)
            (fx>= (string-find r38 "\"hardSafety\":true" 0) 0)
            (fx>= (string-find r39 "\"decision\":\"allow\"" 0) 0)
-           (fx>= (string-find r39 "\"block\":false" 0) 0
+           (fx>= (string-find r39 "\"block\":false" 0) 0)
            (fx>= (string-find r40 "\"match\":true" 0) 0)
            (fx>= (string-find r41 "\"ruleCount\":5" 0) 0)
            (fx>= (string-find r42 "\"count\":5" 0) 0)
