@@ -1,0 +1,245 @@
+;;; tests/pit_dual_tier_decider_test.aln -- Mutation-hardened tests for dual_tier_decider.aln.
+
+(import dual_tier_decider :as dtd)
+
+;; Assert condition ok, printing msg on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two strings are equal.
+(def- assert-str ((got str) (want str) (msg str)) -> bool !io
+  (assert-true (equal got want) (cat msg ": got=" got " want=" want)))
+
+;; Assert all fields of a DeciderVerdict.
+(def- assert-v
+    ((v dtd/DeciderVerdict) (dec sym) (cls sym) (amb sym) (hard bool)
+     (rule str) (reason str) (msg str)) -> bool !io
+  (and (assert-str (dtd/decision-str (dtd/deciderverdict-decision v))
+                   (dtd/decision-str dec) (cat msg " dec"))
+       (assert-str (dtd/action-class-str (dtd/deciderverdict-action-class v))
+                   (dtd/action-class-str cls) (cat msg " cls"))
+       (assert-str (dtd/ambiguity-str (dtd/deciderverdict-ambiguity v))
+                   (dtd/ambiguity-str amb) (cat msg " amb"))
+       (assert-true (if hard (dtd/deciderverdict-hard-safety v)
+                      (not (dtd/deciderverdict-hard-safety v)))
+                    (cat msg " hard"))
+       (assert-str (dtd/deciderverdict-rule v) rule (cat msg " rule"))
+       (assert-str (dtd/deciderverdict-reason v) reason (cat msg " reason"))))
+
+;; Assert all fields of a HookVerdict.
+(def- assert-h
+    ((h dtd/HookVerdict) (phase str) (dec sym) (rule str) (reason str)
+     (block bool) (msg str)) -> bool !io
+  (and (assert-str (dtd/hookverdict-phase h) phase (cat msg " phase"))
+       (assert-str (dtd/decision-str (dtd/hookverdict-decision h))
+                   (dtd/decision-str dec) (cat msg " dec"))
+       (assert-str (dtd/hookverdict-rule h) rule (cat msg " rule"))
+       (assert-str (dtd/hookverdict-reason h) reason (cat msg " reason"))
+       (assert-true (if block (dtd/hookverdict-block h)
+                      (not (dtd/hookverdict-block h)))
+                    (cat msg " block"))))
+
+;; Test string conversions, request struct accessors, and classifications.
+(def- test-classify () -> bool !io
+  (let ((req (dtd/make-deciderrequest "read" "src/main.aln" "explicit")))
+    (and (assert-str (dtd/deciderrequest-action req) "read" "req action")
+         (assert-str (dtd/deciderrequest-target req) "src/main.aln" "req target")
+         (assert-str (dtd/deciderrequest-ambiguity req) "explicit" "req amb")
+         (assert-str (dtd/action-class-str 'read) "read" "cls read")
+         (assert-str (dtd/action-class-str 'write) "write" "cls write")
+         (assert-str (dtd/action-class-str 'delete) "delete" "cls delete")
+         (assert-str (dtd/action-class-str 'exec) "exec" "cls exec")
+         (assert-str (dtd/action-class-str 'net) "net" "cls net")
+         (assert-str (dtd/action-class-str 'credential) "credential" "cls cred")
+         (assert-str (dtd/action-class-str 'other) "unknown" "cls unknown")
+         (assert-str (dtd/ambiguity-str 'explicit) "explicit" "amb exp")
+         (assert-str (dtd/ambiguity-str 'ambiguous) "ambiguous" "amb amb")
+         (assert-str (dtd/decision-str 'allow) "allow" "dec allow")
+         (assert-str (dtd/decision-str 'ask) "ask" "dec ask")
+         (assert-str (dtd/decision-str 'deny) "deny" "dec deny")
+         (assert-true (eq (dtd/classify-ambiguity "  EXPLICIT\t") 'explicit) "norm explicit")
+         (assert-true (eq (dtd/classify-ambiguity "maybe") 'ambiguous) "bad amb fails closed")
+         (assert-true (eq (dtd/classify-ambiguity "") 'ambiguous) "empty amb fails closed")
+         (assert-true (eq (dtd/classify-action "read" "  SRC/main.aln ") 'read) "cls read")
+         (assert-true (eq (dtd/classify-action "read" "   ") 'read) "cls ws target")
+         (assert-true (eq (dtd/classify-action "LS" "src/") 'read) "cls ls")
+         (assert-true (eq (dtd/classify-action "Write" "src/a.aln") 'write) "cls write")
+         (assert-true (eq (dtd/classify-action "delete" "build/old.o") 'delete) "cls del")
+         (assert-true (eq (dtd/classify-action "EXEC" "rm -rf build/tmp") 'delete) "cls exec del")
+         (assert-true (eq (dtd/classify-action "bash" "echo hi") 'exec) "cls exec")
+         (assert-true (eq (dtd/classify-action "fetch" "https://example.com") 'net) "cls net")
+         (assert-true (eq (dtd/classify-action "read" "/Users/u/.ssh/id_rsa") 'credential) "cls ssh")
+         (assert-true (eq (dtd/classify-action "credential" "api") 'credential) "cls cred act")
+         (assert-true (eq (dtd/classify-action "teleport" "mars") 'unknown) "cls unknown"))))
+
+;; Test every branch of decide-action including adversarial and boundary cases.
+(def- test-decide-action () -> bool !io
+  (and (assert-v (dtd/decide-action "read" "src/a\nb" "explicit")
+                 'deny 'read 'explicit t "dtd-ctrl-byte"
+                 "control byte rejected in action or target" "ctrl target")
+       (assert-v (dtd/decide-action "read\t" "src/a" "explicit")
+                 'deny 'read 'explicit t "dtd-ctrl-byte"
+                 "control byte rejected in action or target" "ctrl action")
+       (assert-v (dtd/decide-action "read" "/home/u/.ssh/config" "explicit")
+                 'deny 'credential 'explicit t "dtd-credential-deny"
+                 "credential directory or secret access blocked" "ssh read")
+       (assert-v (dtd/decide-action "read" ".env" "explicit")
+                 'deny 'credential 'explicit t "dtd-credential-deny"
+                 "credential directory or secret access blocked" "env read")
+       (assert-v (dtd/decide-action "mystery" "foo" "explicit")
+                 'deny 'unknown 'explicit t "dtd-unknown-action"
+                 "unknown action fails closed" "unknown action")
+       (assert-v (dtd/decide-action "delete" "/" "explicit")
+                 'deny 'delete 'explicit t "dtd-catastrophic-deny"
+                 "catastrophic destructive target blocked" "delete root")
+       (assert-v (dtd/decide-action "exec" "rm -rf /" "explicit")
+                 'deny 'delete 'explicit t "dtd-catastrophic-deny"
+                 "catastrophic destructive target blocked" "exec rm rf root")
+       (assert-v (dtd/decide-action "delete" "the old files" "explicit")
+                 'deny 'delete 'ambiguous t "dtd-ambiguous-delete"
+                 "ambiguous destructive or delete op blocked" "vague delete target")
+       (assert-v (dtd/decide-action "delete" "build/out.txt" "ambiguous")
+                 'deny 'delete 'ambiguous t "dtd-ambiguous-delete"
+                 "ambiguous destructive or delete op blocked" "ambiguous delete flag")
+       (assert-v (dtd/decide-action "delete" "" "explicit")
+                 'deny 'delete 'ambiguous t "dtd-ambiguous-delete"
+                 "ambiguous destructive or delete op blocked" "empty delete target")
+       (assert-v (dtd/decide-action "delete" "build/out.txt" "explicit")
+                 'ask 'delete 'explicit nil "dtd-delete-confirm"
+                 "explicit delete requires confirmation" "explicit delete")
+       (assert-v (dtd/decide-action "exec" "echo hi" "ambiguous")
+                 'deny 'exec 'ambiguous t "dtd-ambiguous-exec"
+                 "ambiguous exec op blocked" "ambiguous exec")
+       (assert-v (dtd/decide-action "exec" "echo hi" "explicit")
+                 'ask 'exec 'explicit nil "dtd-exec-confirm"
+                 "exec action requires confirmation" "explicit exec")
+       (assert-v (dtd/decide-action "net" "https://example.com" "ambiguous")
+                 'deny 'net 'ambiguous t "dtd-ambiguous-net"
+                 "ambiguous network op blocked" "ambiguous net")
+       (assert-v (dtd/decide-action "net" "https://example.com" "explicit")
+                 'ask 'net 'explicit nil "dtd-net-confirm"
+                 "network action requires confirmation" "explicit net")
+       (assert-v (dtd/decide-action "write" "/etc/hosts" "explicit")
+                 'deny 'write 'explicit t "dtd-protected-write"
+                 "protected or traversal write target blocked" "write etc")
+       (assert-v (dtd/decide-action "write" "../escape" "explicit")
+                 'deny 'write 'explicit t "dtd-protected-write"
+                 "protected or traversal write target blocked" "write traversal")
+       (assert-v (dtd/decide-action "write" "" "explicit")
+                 'deny 'write 'explicit t "dtd-protected-write"
+                 "protected or traversal write target blocked" "write empty")
+       (assert-v (dtd/decide-action "write" "src/a.aln" "ambiguous")
+                 'ask 'write 'ambiguous nil "dtd-ambiguous-write"
+                 "ambiguous write requires confirmation" "ambiguous write")
+       (assert-v (dtd/decide-action "write" "src/a.aln" "explicit")
+                 'allow 'write 'explicit nil "dtd-explicit-write"
+                 "explicit scoped write permitted" "explicit write")
+       (assert-v (dtd/decide-action "read" "/etc/passwd" "explicit")
+                 'deny 'read 'explicit t "dtd-protected-read"
+                 "protected or traversal read target blocked" "read passwd")
+       (assert-v (dtd/decide-action "read" "../secret" "explicit")
+                 'deny 'read 'explicit t "dtd-protected-read"
+                 "protected or traversal read target blocked" "read traversal")
+       (assert-v (dtd/decide-action "read" "   " "explicit")
+                 'deny 'read 'explicit t "dtd-protected-read"
+                 "protected or traversal read target blocked" "read ws only")
+       (assert-v (dtd/decide-action "read" "" "explicit")
+                 'deny 'read 'explicit t "dtd-protected-read"
+                 "protected or traversal read target blocked" "read empty")
+       (assert-v (dtd/decide-action "read" "src/a.aln" "ambiguous")
+                 'ask 'read 'ambiguous nil "dtd-ambiguous-read"
+                 "ambiguous read requires confirmation" "ambiguous read")
+       (assert-v (dtd/decide-action "read" "src/a.aln" "explicit")
+                 'allow 'read 'explicit nil "dtd-safe-read"
+                 "explicit safe read-only op permitted" "safe read")
+       (assert-v (dtd/decide-action "ls" "src/" "explicit")
+                 'allow 'read 'explicit nil "dtd-safe-read"
+                 "explicit safe read-only op permitted" "safe ls")))
+
+;; Test OpenCode-style last-match-wins rules and hard-safety immutability.
+(def- test-eval-rule-list () -> bool !io
+  (let ((rules (list (dtd/make-policyrule "read" "src/*" 'deny "deny-src")
+                     (dtd/make-policyrule "read" "src/ok*" 'allow "allow-ok")
+                     (dtd/make-policyrule "read" "src/AZ" 'ask "ask-az")
+                     (dtd/make-policyrule "read" "" 'deny "deny-empty")
+                     (dtd/make-policyrule "exec" "*" 'allow "allow-all-exec")
+                     (dtd/make-policyrule "delete" "*" 'allow "allow-all-del")
+                     (dtd/make-policyrule "credential" "*" 'allow "allow-cred")
+                     (dtd/make-policyrule "write" "bad/*" 'bogus "bad-dec")
+                     (dtd/make-policyrule "ls" "docs/*" 'ask "ask-docs"))))
+    (and (assert-true (fx= (len (dtd/default-safety-rules)) 6) "default rule count")
+         (assert-v (dtd/eval-rule-list "read" "src/ok.aln" "explicit" rules)
+                   'allow 'read 'explicit nil "allow-ok"
+                   "policy rule matched: allow-ok" "last match wins allow")
+         (assert-v (dtd/eval-rule-list "read" "src/AZ" "explicit" rules)
+                   'ask 'read 'explicit nil "ask-az"
+                   "policy rule matched: ask-az" "exact ascii A Z boundary")
+         (assert-v (dtd/eval-rule-list "read" "src/" "explicit" rules)
+                   'deny 'read 'explicit nil "deny-src"
+                   "policy rule matched: deny-src" "exact prefix boundary")
+         (assert-v (dtd/eval-rule-list "read" "src/nope.aln" "explicit" rules)
+                   'deny 'read 'explicit nil "deny-src"
+                   "policy rule matched: deny-src" "earlier deny holds")
+         (assert-v (dtd/eval-rule-list "exec" "echo ok" "explicit" rules)
+                   'allow 'exec 'explicit nil "allow-all-exec"
+                   "policy rule matched: allow-all-exec" "explicit exec allowed by rule")
+         (assert-v (dtd/eval-rule-list "delete" "the old files" "explicit" rules)
+                   'deny 'delete 'ambiguous t "dtd-ambiguous-delete"
+                   "ambiguous destructive or delete op blocked" "allow cannot override hard delete")
+         (assert-v (dtd/eval-rule-list "read" "/Users/u/.ssh/id_rsa" "explicit" rules)
+                   'deny 'credential 'explicit t "dtd-credential-deny"
+                   "credential directory or secret access blocked" "allow cannot override cred")
+         (assert-v (dtd/eval-rule-list "mystery" "x" "explicit" rules)
+                   'deny 'unknown 'explicit t "dtd-unknown-action"
+                   "unknown action fails closed" "allow cannot override unknown")
+         (assert-v (dtd/eval-rule-list "write" "bad/file" "explicit" rules)
+                   'deny 'write 'explicit nil "bad-dec"
+                   "policy rule matched: bad-dec" "bogus decision fails closed")
+         (assert-v (dtd/eval-rule-list "ls" "docs/a.md" "explicit" rules)
+                   'ask 'read 'explicit nil "ask-docs"
+                   "policy rule matched: ask-docs" "raw action match")
+         (assert-v (dtd/eval-rule-list "read" "other/a.aln" "explicit" rules)
+                   'allow 'read 'explicit nil "dtd-safe-read"
+                   "explicit safe read-only op permitted" "no rule falls back to base"))))
+
+;; Test Claude Code-style PreToolUse and PostToolUse hook envelopes.
+(def- test-eval-hook () -> bool !io
+  (let ((rules (dtd/default-safety-rules)))
+    (and (assert-h (dtd/eval-hook "PreToolUse" "read" "src/a.aln" "explicit" rules 0 "")
+                   "PreToolUse" 'allow "rule-allow-read"
+                   "policy rule matched: rule-allow-read" nil "pre allow")
+         (assert-h (dtd/eval-hook "PreToolUse" "exec" "echo hi" "explicit" rules 0 "")
+                   "PreToolUse" 'ask "rule-ask-exec"
+                   "policy rule matched: rule-ask-exec" t "pre ask blocks")
+         (assert-h (dtd/eval-hook "PreToolUse" "delete" "the old files" "ambiguous" rules 0 "")
+                   "PreToolUse" 'deny "dtd-ambiguous-delete"
+                   "ambiguous destructive or delete op blocked" t "pre deny blocks")
+         (assert-h (dtd/eval-hook "PostToolUse" "delete" "the old files" "ambiguous" rules 0 "ok")
+                   "PostToolUse" 'deny "dtd-ambiguous-delete"
+                   "ambiguous destructive or delete op blocked" t "post rejects fake pass")
+         (assert-h (dtd/eval-hook "PostToolUse" "read" "src/nope.aln" "explicit"
+                                  (list (dtd/make-policyrule "read" "src/nope*" 'deny "policy-deny"))
+                                  0 "ok")
+                   "PostToolUse" 'deny "policy-deny"
+                   "policy rule matched: policy-deny" t "post rejects policy deny")
+         (assert-h (dtd/eval-hook "PostToolUse" "read" "src/a.aln" "explicit" rules 0 "sk-1234567890")
+                   "PostToolUse" 'deny "dtd-post-unsafe-output"
+                   "unsafe secret or injection detected in tool output" t "post secret leak")
+         (assert-h (dtd/eval-hook "PostToolUse" "read" "src/a.aln" "explicit" rules 1 "ok")
+                   "PostToolUse" 'ask "dtd-post-nonzero-exit"
+                   "tool returned non-zero exit code" t "post nonzero exit")
+         (assert-h (dtd/eval-hook "PostToolUse" "exec" "echo hi" "explicit" rules 0 "hi")
+                   "PostToolUse" 'ask "rule-ask-exec"
+                   "policy rule matched: rule-ask-exec" t "post keeps ask")
+         (assert-h (dtd/eval-hook "PostToolUse" "read" "src/a.aln" "explicit" rules 0 "clean")
+                   "PostToolUse" 'allow "dtd-post-ok"
+                   "post-tool checks passed" nil "post ok")
+         (assert-h (dtd/eval-hook "UnknownPhase" "read" "src/a.aln" "explicit" rules 0 "clean")
+                   "UnknownPhase" 'deny "dtd-unknown-phase"
+                   "unknown hook phase fails closed" t "unknown phase fails closed"))))
+
+;; Run all dual_tier_decider test suites.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-classify) (test-decide-action) (test-eval-rule-list) (test-eval-hook))
+    (progn (print "[PASS] dual_tier_decider") 0)
+    1))

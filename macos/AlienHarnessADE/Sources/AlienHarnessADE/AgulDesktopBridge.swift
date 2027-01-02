@@ -86,6 +86,48 @@ public struct AgulEgressAuditResult: Sendable {
   public let rawJson: String
 }
 
+public struct AgulDeciderVerdict: Sendable {
+  public let ok: Bool
+  public let decision: String
+  public let actionClass: String
+  public let ambiguity: String
+  public let hardSafety: Bool
+  public let rule: String
+  public let reason: String
+
+  public func toDictionary() -> [String: Any] {
+    [
+      "ok": ok,
+      "decision": decision,
+      "actionClass": actionClass,
+      "ambiguity": ambiguity,
+      "hardSafety": hardSafety,
+      "rule": rule,
+      "reason": reason,
+    ]
+  }
+}
+
+public struct AgulHookVerdict: Sendable {
+  public let ok: Bool
+  public let phase: String
+  public let decision: String
+  public let rule: String
+  public let reason: String
+  public let block: Bool
+
+  public func toDictionary() -> [String: Any] {
+    [
+      "ok": ok,
+      "phase": phase,
+      "decision": decision,
+      "rule": rule,
+      "reason": reason,
+      "block": block,
+    ]
+  }
+}
+
 public struct AgulDxGuide: Sendable {
   public let version: String
   public let instructions: String
@@ -1087,5 +1129,103 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       return AgulCheckpointComparePlan(ok: true, valid: valid, rule: rule, fromId: fid, toId: tid, seqDelta: seqDelta, filesDelta: filesDelta, bytesDelta: bytesDelta, reason: reason)
     }
     return AgulCheckpointComparePlan(ok: false, valid: false, rule: "ckpt-kernel-offline", fromId: fromId, toId: toId, seqDelta: 0, filesDelta: 0, bytesDelta: 0, reason: "checkpoint_store kernel unavailable")
+
+  // MARK: - Dual-Tier Safety Decider & Hook Envelope (H1)
+
+  private func encodeDeciderRules(_ rules: [[String: String]]?, into payload: inout [String: Any]) {
+    guard let rules = rules else { return }
+    payload["ruleCount"] = rules.count
+    for (idx, r) in rules.enumerated() {
+      let act = r["action"] ?? "*"
+      let tgt = r["target"] ?? "*"
+      let dec = r["decision"] ?? "deny"
+      let rid = r["ruleId"] ?? "rule-\(idx)"
+      payload["r\(idx)"] = "\(act)|\(tgt)|\(dec)|\(rid)"
+    }
+  }
+
+  public func deciderEvalRules(
+    action: String,
+    target: String,
+    ambiguity: String = "ambiguous",
+    rules: [[String: String]]? = nil
+  ) -> AgulDeciderVerdict {
+    var payload: [String: Any] = [
+      "op": "dtd_eval_rules",
+      "action": action,
+      "target": target,
+      "ambiguity": ambiguity,
+    ]
+    encodeDeciderRules(rules, into: &payload)
+    if let resp = call(payload),
+       let decision = resp["decision"] as? String,
+       let actionClass = resp["actionClass"] as? String,
+       let amb = resp["ambiguity"] as? String,
+       let hardSafety = resp["hardSafety"] as? Bool,
+       let rule = resp["rule"] as? String,
+       let reason = resp["reason"] as? String {
+      return AgulDeciderVerdict(
+        ok: true,
+        decision: decision,
+        actionClass: actionClass,
+        ambiguity: amb,
+        hardSafety: hardSafety,
+        rule: rule,
+        reason: reason
+      )
+    }
+    return AgulDeciderVerdict(
+      ok: false,
+      decision: "deny",
+      actionClass: "unknown",
+      ambiguity: "ambiguous",
+      hardSafety: true,
+      rule: "dtd-kernel-offline",
+      reason: "dual_tier_decider kernel unavailable (fail-closed)"
+    )
+  }
+
+  public func deciderEvalHook(
+    phase: String,
+    action: String,
+    target: String,
+    ambiguity: String = "ambiguous",
+    rules: [[String: String]]? = nil,
+    exitCode: Int = 0,
+    output: String = ""
+  ) -> AgulHookVerdict {
+    var payload: [String: Any] = [
+      "op": "dtd_eval_hook",
+      "phase": phase,
+      "action": action,
+      "target": target,
+      "ambiguity": ambiguity,
+      "exitCode": exitCode,
+      "output": output,
+    ]
+    encodeDeciderRules(rules, into: &payload)
+    if let resp = call(payload),
+       let ph = resp["phase"] as? String,
+       let decision = resp["decision"] as? String,
+       let rule = resp["rule"] as? String,
+       let reason = resp["reason"] as? String,
+       let block = resp["block"] as? Bool {
+      return AgulHookVerdict(
+        ok: true,
+        phase: ph,
+        decision: decision,
+        rule: rule,
+        reason: reason,
+        block: block
+      )
+    }
+    return AgulHookVerdict(
+      ok: false,
+      phase: phase,
+      decision: "deny",
+      rule: "dtd-kernel-offline",
+      reason: "dual_tier_decider kernel unavailable (fail-closed)",
+      block: true
+    )
   }
 }

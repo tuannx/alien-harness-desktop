@@ -18,6 +18,7 @@
   (import agentic_dx :as dx)
   (import hunk_diff :as hd)
   (import checkpoint_store :as cs)
+  (import dual_tier_decider :as dtd)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -409,6 +410,66 @@
                 ",\"filesDelta\":" (str (cs/compareplan-files-delta cm))
                 ",\"bytesDelta\":" (str (cs/compareplan-bytes-delta cm))
                 ",\"reason\":" (js/json-quote-str (cs/compareplan-reason cm)) "}")))
+
+  ;; Parse a single policy rule string formatted as "action|target|decision|ruleId".
+  (def- parse-rule-str ((spec str)) -> (list dtd/PolicyRule)
+    (let* ((s1 (string-find spec "|" 0))
+           (s2 (if (fx>= s1 0) (string-find spec "|" (fx+ s1 1)) -1))
+           (s3 (if (fx>= s2 0) (string-find spec "|" (fx+ s2 1)) -1)))
+      (if (or (fx< s1 0) (fx< s2 0) (fx< s3 0))
+        nil
+        (let* ((act (sub spec 0 s1))
+               (tgt (sub spec (fx+ s1 1) s2))
+               (ds (sub spec (fx+ s2 1) s3))
+               (rid (sub spec (fx+ s3 1) (len spec)))
+               (dec (cond
+                      ((equal ds "allow") 'allow)
+                      ((equal ds "ask") 'ask)
+                      (t 'deny))))
+          (list (dtd/make-policyrule act tgt dec rid))))))
+
+  ;; Parse indexed rule overrides r0..r(n-1) from JSONL request object.
+  (def- (j-rules v) ((obj (map str v)) (i i64) (acc (list dtd/PolicyRule))) -> (list dtd/PolicyRule)
+    (if (fx< i 0)
+      acc
+      (let ((parsed (parse-rule-str (j-str obj (cat "r" (str i)) ""))))
+        (j-rules obj (fx- i 1) (if (null parsed) acc (cons (car parsed) acc))))))
+
+  ;; Serialize a DeciderVerdict to JSONL response format.
+  (def- dtd-verdict-json ((id str) (v dtd/DeciderVerdict)) -> str
+    (cat "{\"id\":" (js/json-quote-str id)
+         ",\"ok\":true,\"decision\":" (js/json-quote-str (dtd/decision-str (dtd/deciderverdict-decision v)))
+         ",\"actionClass\":" (js/json-quote-str (dtd/action-class-str (dtd/deciderverdict-action-class v)))
+         ",\"ambiguity\":" (js/json-quote-str (dtd/ambiguity-str (dtd/deciderverdict-ambiguity v)))
+         ",\"hardSafety\":" (if (dtd/deciderverdict-hard-safety v) "true" "false")
+         ",\"rule\":" (js/json-quote-str (dtd/deciderverdict-rule v))
+         ",\"reason\":" (js/json-quote-str (dtd/deciderverdict-reason v)) "}"))
+
+  ;; Handle dual-tier safety decider and hook ops (dtd_*).
+  (def- (dispatch-dtd-op v) ((id str) (op str) (obj (map str v))) -> str
+    (let* ((rc (j-int obj "ruleCount" -1))
+           (rules (if (fx< rc 0)
+                    (dtd/default-safety-rules)
+                    (j-rules obj (fx- rc 1) nil)))
+           (act (j-str obj "action" ""))
+           (tgt (j-str obj "target" ""))
+           (amb (j-str obj "ambiguity" "ambiguous")))
+      (cond
+        ((equal op "dtd_decide")
+         (dtd-verdict-json id (dtd/decide-action act tgt amb)))
+        ((equal op "dtd_eval_rules")
+         (dtd-verdict-json id (dtd/eval-rule-list act tgt amb rules)))
+        ((equal op "dtd_eval_hook")
+         (let ((h (dtd/eval-hook (j-str obj "phase" "")
+                                 act tgt amb rules
+                                 (j-int obj "exitCode" 0)
+                                 (j-str obj "output" ""))))
+           (cat "{\"id\":" (js/json-quote-str id)
+                ",\"ok\":true,\"phase\":" (js/json-quote-str (dtd/hookverdict-phase h))
+                ",\"decision\":" (js/json-quote-str (dtd/decision-str (dtd/hookverdict-decision h)))
+                ",\"rule\":" (js/json-quote-str (dtd/hookverdict-rule h))
+                ",\"reason\":" (js/json-quote-str (dtd/hookverdict-reason h))
+                ",\"block\":" (if (dtd/hookverdict-block h) "true" "false") "}")))
         (t
          (cat "{\"id\":" (js/json-quote-str id)
               ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}")))))
@@ -609,6 +670,8 @@
                  (dispatch-hunk-op (j-str v "id" "") op v))
                 ((fx= (string-find op "ckpt_" 0) 0)
                  (dispatch-ckpt-op (j-str v "id" "") op v))
+                ((fx= (string-find op "dtd_" 0) 0)
+                 (dispatch-dtd-op (j-str v "id" "") op v))
                 (t (dispatch-op (j-str v "id" "") op v)))))))))
 
   ;; Persistent stdio JSONL server loop (exits cleanly on EOF).
@@ -620,7 +683,7 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 36 kernel JSONL ops in-process.
+  ;; Verify all 39 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
           (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
@@ -657,7 +720,10 @@
           (r33 (handle-kernel-line "{\"id\":\"33\",\"op\":\"ckpt_can_add\",\"storeCount\":1,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"init\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"candId\":\"c2\",\"candParentId\":\"c1\",\"candSeq\":2,\"candTimestamp\":20,\"candLabel\":\"next\",\"candFilesCount\":2,\"candBytesEstimate\":150,\"maxCount\":5,\"maxBytes\":500}"))
           (r34 (handle-kernel-line "{\"id\":\"34\",\"op\":\"ckpt_prune\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":2,\"c1.bytesEstimate\":150,\"maxCount\":1,\"maxBytes\":500}"))
           (r35 (handle-kernel-line "{\"id\":\"35\",\"op\":\"ckpt_rollback\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":2,\"c1.bytesEstimate\":150,\"targetId\":\"c1\"}"))
-          (r36 (handle-kernel-line "{\"id\":\"36\",\"op\":\"ckpt_compare\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":3,\"c1.bytesEstimate\":250,\"fromId\":\"c1\",\"toId\":\"c2\"}")))
+          (r36 (handle-kernel-line "{\"id\":\"36\",\"op\":\"ckpt_compare\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":3,\"c1.bytesEstimate\":250,\"fromId\":\"c1\",\"toId\":\"c2\"}")
+          (r37 (handle-kernel-line "{\"id\":\"37\",\"op\":\"dtd_decide\",\"action\":\"delete\",\"target\":\"the old files\",\"ambiguity\":\"ambiguous\"}"))
+          (r38 (handle-kernel-line "{\"id\":\"38\",\"op\":\"dtd_eval_rules\",\"action\":\"read\",\"target\":\"/home/u/.ssh/id_rsa\",\"ambiguity\":\"explicit\",\"ruleCount\":1,\"r0\":\"credential|*|allow|bad-allow\"}"))
+          (r39 (handle-kernel-line "{\"id\":\"39\",\"op\":\"dtd_eval_hook\",\"phase\":\"PreToolUse\",\"action\":\"read\",\"target\":\"src/a.aln\",\"ambiguity\":\"explicit\"}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
@@ -687,7 +753,7 @@
            (fx>= (string-find r21 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r22 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r23 "\"capsNoneZeroEgressProof\":\"caps-none-zero-egress-verified\"" 0) 0)
-           (fx>= (string-find r23 "\"pluginCount\":19" 0) 0)
+           (fx>= (string-find r23 "\"pluginCount\":20" 0) 0)
            (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)
            (fx< (string-find r25 "idle-server-7" 0) 0)
            (fx>= (string-find r25 "[{\"id\":\"idle-server-8\"" 0) 0)
@@ -703,4 +769,10 @@
            (fx>= (string-find r33 "\"allowed\":true" 0) 0)
            (fx>= (string-find r34 "\"dropIds\":[\"c1\"]" 0) 0)
            (fx>= (string-find r35 "\"rule\":\"ckpt-rollback-ok\"" 0) 0)
-           (fx>= (string-find r36 "\"bytesDelta\":150" 0) 0)))))
+           (fx>= (string-find r36 "\"bytesDelta\":150" 0) 0
+           (fx>= (string-find r37 "\"decision\":\"deny\"" 0) 0)
+           (fx>= (string-find r37 "\"rule\":\"dtd-ambiguous-delete\"" 0) 0)
+           (fx>= (string-find r38 "\"decision\":\"deny\"" 0) 0)
+           (fx>= (string-find r38 "\"hardSafety\":true" 0) 0)
+           (fx>= (string-find r39 "\"decision\":\"allow\"" 0) 0)
+           (fx>= (string-find r39 "\"block\":false" 0) 0)))))

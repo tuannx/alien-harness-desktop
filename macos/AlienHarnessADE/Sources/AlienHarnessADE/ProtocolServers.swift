@@ -1012,6 +1012,32 @@ public final class DualProtocolRouter: @unchecked Sendable {
       default:
         return (remediationJson(code: "invalid_args", detail: "Unknown action: \(action). Use create|list|prune|rollback_plan|compare"), true)
       }
+    case "ade_decider_eval":
+      let action = (args["action"] as? String) ?? ""
+      let target = (args["target"] as? String) ?? ""
+      let ambiguity = (args["ambiguity"] as? String) ?? "ambiguous"
+      let rules = args["rules"] as? [[String: String]]
+      if let phase = args["phase"] as? String {
+        let exitCode = (args["exitCode"] as? Int) ?? 0
+        let output = (args["output"] as? String) ?? ""
+        let hv = agulKernel.deciderEvalHook(
+          phase: phase,
+          action: action,
+          target: target,
+          ambiguity: ambiguity,
+          rules: rules,
+          exitCode: exitCode,
+          output: output
+        )
+        return (jsonString(hv.toDictionary()), !hv.ok || hv.decision == "deny")
+      }
+      let dv = agulKernel.deciderEvalRules(
+        action: action,
+        target: target,
+        ambiguity: ambiguity,
+        rules: rules
+      )
+      return (jsonString(dv.toDictionary()), !dv.ok || dv.decision == "deny")
     default:
       if ADEDevTools.readOnlyTools.contains(name), let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
       return (remediationJson(code: "unknown_tool", detail: name), true)
@@ -1424,6 +1450,24 @@ public final class DualProtocolRouter: @unchecked Sendable {
           "toId": ["type": "string"],
         ],
         "required": ["action"],
+      "name": "ade_decider_eval",
+      "description": "Evaluate a proposed tool action through the Pure-Alien local safety/ambiguity decider, OpenCode-style last-match-wins rules, and optional PreToolUse/PostToolUse hook envelope.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": ["type": "string", "description": "Proposed action verb (read, write, delete, exec, net, credential, etc.)"],
+          "target": ["type": "string", "description": "Target path, command, URL, or description"],
+          "ambiguity": ["type": "string", "description": "explicit | ambiguous (defaults to ambiguous fail-closed)"],
+          "phase": ["type": "string", "description": "Optional hook phase: PreToolUse | PostToolUse"],
+          "rules": [
+            "type": "array",
+            "description": "Optional last-match-wins policy rules [{action, target, decision, ruleId}]",
+            "items": ["type": "object"],
+          ] as [String: Any],
+          "exitCode": ["type": "integer", "description": "Tool exit code for PostToolUse (default 0)"],
+          "output": ["type": "string", "description": "Tool output text scanned on PostToolUse"],
+        ] as [String: Any],
+        "required": ["action", "target"],
       ],
     ],
     ] + ADEDevTools.readOnlySchema
