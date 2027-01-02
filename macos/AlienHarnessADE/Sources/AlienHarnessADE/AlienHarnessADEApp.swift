@@ -1038,6 +1038,18 @@ enum AlienHarnessADEntry {
     return nil
   }
 
+  private static func isSymlink(atPath path: String) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0 else { return false }
+    return (st.st_mode & S_IFMT) == S_IFLNK
+  }
+
+  private static func isStrictlyWithin(_ child: URL, root: URL) -> Bool {
+    let rp = root.resolvingSymlinksInPath().standardizedFileURL.path
+    let cp = child.resolvingSymlinksInPath().standardizedFileURL.path
+    return cp.hasPrefix(rp == "/" ? "/" : rp + "/")
+  }
+
   private static func installAdeSkills(workspace: String, targetDir: String, kernel: AgulDesktopKernel) -> (ok: Bool, json: String, installed: [String]) {
     func enc(_ obj: [String: Any]) -> String {
       guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
@@ -1046,22 +1058,47 @@ enum AlienHarnessADEntry {
       }
       return s
     }
-    guard kernel.dxSecretFree(targetDir) else {
-      let rem = kernel.dxRemediation(code: "secret_rejected", detail: "target dir contains secret pattern")
+    func failRem(_ code: String, _ detail: String) -> (ok: Bool, json: String, installed: [String]) {
+      let rem = kernel.dxRemediation(code: code, detail: detail)
       return (false, enc(["ok": false, "code": rem.code, "cause": rem.cause, "next_action": rem.nextAction, "retryable": rem.retryable]), [])
     }
-    guard let srcDir = locateBundledSkillsDir(workspace: workspace) else {
-      return (false, enc(["ok": false, "error": "bundled skills directory not found"]), [])
+    guard !targetDir.isEmpty else {
+      return failRem("invalid_args", "targetDir must not be empty")
     }
+    guard !targetDir.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
+      return failRem("invalid_args", "targetDir contains control characters")
+    }
+    let rawParts = targetDir.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard !rawParts.contains("..") else {
+      return failRem("invalid_args", "targetDir must not contain '..' path traversal")
+    }
+    guard kernel.dxSecretFree(targetDir) else {
+      return failRem("secret_rejected", "target dir contains secret pattern")
+    }
+    guard !isSymlink(atPath: targetDir) else {
+      return failRem("invalid_args", "targetDir must not be a symlink")
+    }
+    guard let srcDir = locateBundledSkillsDir(workspace: workspace) else {
+      return failRem("invalid_args", "bundled skills directory not found")
+    }
+    let srcRootUrl = URL(fileURLWithPath: srcDir)
+    let dstRootUrl = URL(fileURLWithPath: targetDir)
     let fm = FileManager.default
     do {
       try fm.createDirectory(atPath: targetDir, withIntermediateDirectories: true)
       let items = try fm.contentsOfDirectory(atPath: srcDir).sorted()
       var installed: [String] = []
       for item in items {
-        let srcSkill = URL(fileURLWithPath: srcDir).appendingPathComponent(item)
+        guard !item.isEmpty, item != ".", item != "..", !item.contains("/"), !item.contains("\\") else {
+          return failRem("invalid_args", "unsafe skill directory name")
+        }
+        let srcSkill = srcRootUrl.appendingPathComponent(item)
         let srcFile = srcSkill.appendingPathComponent("SKILL.md")
         guard fm.fileExists(atPath: srcFile.path) else { continue }
+        guard !isSymlink(atPath: srcSkill.path), !isSymlink(atPath: srcFile.path),
+              isStrictlyWithin(srcSkill, root: srcRootUrl), isStrictlyWithin(srcFile, root: srcRootUrl) else {
+          return failRem("invalid_args", "bundled skill source symlink rejected for \(item)")
+        }
         let body = try String(contentsOf: srcFile, encoding: .utf8)
         let verdict = kernel.ggVetSkill(skillId: item, sourceUrl: "builtin", body: body, autoInstall: true)
         guard verdict.decision == "allow" else {
@@ -1070,8 +1107,12 @@ enum AlienHarnessADEntry {
         guard kernel.dxSecretFree(body) else {
           return (false, enc(["ok": false, "error": "secret pattern detected in skill \(item)"]), installed)
         }
-        let dstSkill = URL(fileURLWithPath: targetDir).appendingPathComponent(item)
+        let dstSkill = dstRootUrl.appendingPathComponent(item)
         let dstFile = dstSkill.appendingPathComponent("SKILL.md")
+        guard !isSymlink(atPath: dstSkill.path), !isSymlink(atPath: dstFile.path),
+              isStrictlyWithin(dstSkill, root: dstRootUrl), isStrictlyWithin(dstFile, root: dstRootUrl) else {
+          return failRem("invalid_args", "destination skill symlink escape rejected for \(item)")
+        }
         try fm.createDirectory(at: dstSkill, withIntermediateDirectories: true)
         try body.write(to: dstFile, atomically: true, encoding: .utf8)
         installed.append(item)
@@ -1191,11 +1232,12 @@ enum AlienHarnessADEntry {
       if (gsSec.responses.first ?? "").contains(sample) { secretSafeOk = false }
     }
 
-    // 7. --install-ade-skills into a temp dir preserves unrelated existing skill.
+    // 7. --install-ade-skills into a temp dir preserves unrelated existing skill and rejects traversal/symlinks.
     let fm = FileManager.default
     let tmp = fm.temporaryDirectory.appendingPathComponent("ade-dx-skills-\(UUID().uuidString)")
     defer { try? fm.removeItem(at: tmp) }
     var installOk = false
+    var installTraversalOk = false
     do {
       let keepDir = tmp.appendingPathComponent("unrelated-skill")
       try fm.createDirectory(at: keepDir, withIntermediateDirectories: true)
@@ -1209,11 +1251,39 @@ enum AlienHarnessADEntry {
         && fm.fileExists(atPath: tmp.appendingPathComponent("alien-harness-ade/SKILL.md").path)
         && fm.fileExists(atPath: tmp.appendingPathComponent("alien-harness-devtools/SKILL.md").path)
         && keptBody == "keep-me-unchanged"
+
+      let escDir = tmp.appendingPathComponent("escaped")
+      let travPath = tmp.appendingPathComponent("a").path + "/../escaped"
+      let travRes = installAdeSkills(workspace: workspace, targetDir: travPath, kernel: kernel)
+      let travObj = parseJsonObj(travRes.json)
+
+      let symTarget = tmp.appendingPathComponent("outside-target")
+      try fm.createDirectory(at: symTarget, withIntermediateDirectories: true)
+      let symRoot = tmp.appendingPathComponent("sym-install")
+      try fm.createDirectory(at: symRoot, withIntermediateDirectories: true)
+      try fm.createSymbolicLink(at: symRoot.appendingPathComponent("alien-harness-ade"), withDestinationURL: symTarget)
+      let symRes = installAdeSkills(workspace: workspace, targetDir: symRoot.path, kernel: kernel)
+      let symObj = parseJsonObj(symRes.json)
+
+      let leafLink = tmp.appendingPathComponent("leaf-link")
+      try fm.createSymbolicLink(at: leafLink, withDestinationURL: symTarget)
+      let leafRes = installAdeSkills(workspace: workspace, targetDir: leafLink.path, kernel: kernel)
+      let leafObj = parseJsonObj(leafRes.json)
+
+      installTraversalOk = !travRes.ok
+        && (travObj?["code"] as? String) == "invalid_args"
+        && !fm.fileExists(atPath: escDir.path)
+        && !symRes.ok
+        && (symObj?["code"] as? String) == "invalid_args"
+        && !fm.fileExists(atPath: symTarget.appendingPathComponent("SKILL.md").path)
+        && !leafRes.ok
+        && (leafObj?["code"] as? String) == "invalid_args"
     } catch {
       installOk = false
+      installTraversalOk = false
     }
 
-    let ok = kernel.isPureAlienActive && instructionsOk && getStartedOk && all7Ok && allBundleOk && resourceOk && remediationOk && secretSafeOk && installOk
+    let ok = kernel.isPureAlienActive && instructionsOk && getStartedOk && all7Ok && allBundleOk && resourceOk && remediationOk && secretSafeOk && installOk && installTraversalOk
     let summary: [String: Any] = [
       "ok": ok,
       "agulPureAlienKernel": kernel.isPureAlienActive,
@@ -1225,6 +1295,7 @@ enum AlienHarnessADEntry {
       "remediationOk": remediationOk,
       "secretSafeOk": secretSafeOk,
       "installSkillsOk": installOk,
+      "installTraversalOk": installTraversalOk,
     ]
     if let d = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
        let s = String(data: d, encoding: .utf8) {
