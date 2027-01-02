@@ -16,6 +16,8 @@
   (import egress_manifest :as em)
   (import vitals_advisor :as va)
   (import agentic_dx :as dx)
+  (import hunk_diff :as hd)
+  (import checkpoint_store :as cs)
   (import json :as js)
 
   ;; Read string field from JSON map object with fallback.
@@ -293,6 +295,124 @@
        (cat "{\"id\":" (js/json-quote-str id)
             ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
 
+  ;; Read string list keys pfx0..pfx(i) in order.
+  (def- (j-str-seq v) ((obj (map str v)) (pfx str) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (j-str-seq obj pfx (fx- i 1) (cons (j-str obj (cat pfx (str i)) "") acc))))
+
+  ;; Read integer list keys pfx0..pfx(i) in order.
+  (def- (j-int-seq v) ((obj (map str v)) (pfx str) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc
+      (j-int-seq obj pfx (fx- i 1) (cons (j-int obj (cat pfx (str i)) 0) acc))))
+
+  ;; Read checkpoints c0..c(i) from flat JSON object fields.
+  (def- (j-checkpoints v)
+      ((obj (map str v)) (i i64) (acc (list cs/Checkpoint))) -> (list cs/Checkpoint)
+    (if (fx< i 0) acc
+      (let ((k (cat "c" (str i))))
+        (j-checkpoints obj (fx- i 1)
+          (cons (cs/make-checkpoint
+                  (j-str obj (cat k ".id") "")
+                  (j-str obj (cat k ".parentId") "")
+                  (j-int obj (cat k ".seq") 0)
+                  (j-int obj (cat k ".timestamp") 0)
+                  (j-str obj (cat k ".label") "")
+                  (j-int obj (cat k ".filesCount") 0)
+                  (j-int obj (cat k ".bytesEstimate") 0))
+                acc)))))
+
+  ;; Serialize a list of DiffHunk records to JSON array string.
+  (def- hunks-json-loop ((xs (list hd/DiffHunk)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((h (car xs))
+             (pfx (if first "" ","))
+             (item (cat pfx "{\"index\":" (str (hd/diffhunk-index h))
+                        ",\"oldStart\":" (str (hd/diffhunk-old-start h))
+                        ",\"oldCount\":" (str (hd/diffhunk-old-count h))
+                        ",\"newStart\":" (str (hd/diffhunk-new-start h))
+                        ",\"newCount\":" (str (hd/diffhunk-new-count h))
+                        ",\"header\":" (js/json-quote-str (hd/diffhunk-header h))
+                        ",\"lineCount\":" (str (len (hd/diffhunk-lines h))) "}")))
+        (hunks-json-loop (cdr xs) nil (strbuf-push-str! sb item)))))
+
+  ;; Handle hunk diff ops (hunk_*).
+  (def- (dispatch-hunk-op v) ((id str) (op str) (obj (map str v))) -> str
+    (cond
+      ((equal op "hunk_list")
+       (let* ((res (hd/list-hunks (j-str obj "diff" "")))
+              (hdr (hd/hunkparseresult-header res))
+              (hs (hd/hunkparseresult-hunks res)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"valid\":" (if (hd/hunkparseresult-ok res) "true" "false")
+              ",\"error\":" (js/json-quote-str (hd/hunkparseresult-error res))
+              ",\"oldPath\":" (js/json-quote-str (hd/diffheader-old-path hdr))
+              ",\"newPath\":" (js/json-quote-str (hd/diffheader-new-path hdr))
+              ",\"count\":" (str (len hs))
+              ",\"hunks\":" (hunks-json-loop hs t (strbuf-push-byte! (strbuf-new 256) 91)) "}")))
+      ((equal op "hunk_apply")
+       (let* ((orig (j-str-seq obj "l" (fx- (j-int obj "lineCount" 0) 1) nil))
+              (sel (j-int-seq obj "sel" (fx- (j-int obj "selCount" 0) 1) nil))
+              (res (hd/apply-selected-hunks orig (j-str obj "diff" "") sel)))
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":true,\"applied\":" (if (hd/hunkapplyresult-ok res) "true" "false")
+              ",\"error\":" (js/json-quote-str (hd/hunkapplyresult-error res))
+              ",\"appliedCount\":" (str (hd/hunkapplyresult-applied-count res))
+              ",\"lines\":" (json-str-list (hd/hunkapplyresult-lines res)) "}")))
+      (t
+       (cat "{\"id\":" (js/json-quote-str id)
+            ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}"))))
+
+  ;; Handle shadow checkpoint ops (ckpt_*).
+  (def- (dispatch-ckpt-op v) ((id str) (op str) (obj (map str v))) -> str
+    (let ((store (j-checkpoints obj (fx- (j-int obj "storeCount" 0) 1) nil)))
+      (cond
+        ((equal op "ckpt_can_add")
+         (let* ((cand (cs/make-checkpoint
+                        (j-str obj "candId" "")
+                        (j-str obj "candParentId" "")
+                        (j-int obj "candSeq" 0)
+                        (j-int obj "candTimestamp" 0)
+                        (j-str obj "candLabel" "")
+                        (j-int obj "candFilesCount" 0)
+                        (j-int obj "candBytesEstimate" 0)))
+                (vd (cs/can-add-p store cand (j-int obj "maxCount" 0) (j-int obj "maxBytes" 0))))
+           (cat "{\"id\":" (js/json-quote-str id)
+                ",\"ok\":true,\"allowed\":" (if (cs/checkpointverdict-ok vd) "true" "false")
+                ",\"rule\":" (js/json-quote-str (cs/checkpointverdict-rule vd))
+                ",\"reason\":" (js/json-quote-str (cs/checkpointverdict-reason vd)) "}")))
+        ((equal op "ckpt_prune")
+         (let ((pp (cs/prune-plan store (j-int obj "maxCount" 0) (j-int obj "maxBytes" 0))))
+           (cat "{\"id\":" (js/json-quote-str id)
+                ",\"ok\":true,\"valid\":" (if (cs/pruneplan-ok pp) "true" "false")
+                ",\"keepIds\":" (json-str-list (cs/pruneplan-keep-ids pp))
+                ",\"dropIds\":" (json-str-list (cs/pruneplan-drop-ids pp))
+                ",\"keptBytes\":" (str (cs/pruneplan-kept-bytes pp))
+                ",\"droppedBytes\":" (str (cs/pruneplan-dropped-bytes pp)) "}")))
+        ((equal op "ckpt_rollback")
+         (let ((rb (cs/rollback-plan store (j-str obj "targetId" ""))))
+           (cat "{\"id\":" (js/json-quote-str id)
+                ",\"ok\":true,\"valid\":" (if (cs/rollbackplan-ok rb) "true" "false")
+                ",\"rule\":" (js/json-quote-str (cs/rollbackplan-rule rb))
+                ",\"targetId\":" (js/json-quote-str (cs/rollbackplan-target-id rb))
+                ",\"restorePath\":" (json-str-list (cs/rollbackplan-restore-path rb))
+                ",\"droppedIds\":" (json-str-list (cs/rollbackplan-dropped-ids rb))
+                ",\"reason\":" (js/json-quote-str (cs/rollbackplan-reason rb)) "}")))
+        ((equal op "ckpt_compare")
+         (let ((cm (cs/compare-pair store (j-str obj "fromId" "") (j-str obj "toId" ""))))
+           (cat "{\"id\":" (js/json-quote-str id)
+                ",\"ok\":true,\"valid\":" (if (cs/compareplan-ok cm) "true" "false")
+                ",\"rule\":" (js/json-quote-str (cs/compareplan-rule cm))
+                ",\"fromId\":" (js/json-quote-str (cs/compareplan-from-id cm))
+                ",\"toId\":" (js/json-quote-str (cs/compareplan-to-id cm))
+                ",\"seqDelta\":" (str (cs/compareplan-seq-delta cm))
+                ",\"filesDelta\":" (str (cs/compareplan-files-delta cm))
+                ",\"bytesDelta\":" (str (cs/compareplan-bytes-delta cm))
+                ",\"reason\":" (js/json-quote-str (cs/compareplan-reason cm)) "}")))
+        (t
+         (cat "{\"id\":" (js/json-quote-str id)
+              ",\"ok\":false,\"error\":" (js/json-quote-str (cat "unknown op: " op)) "}")))))
+
   ;; Handle one decoded JSONL kernel op object.
   (def- (dispatch-op v) ((id str) (op str) (obj (map str v))) -> str
     (cond
@@ -485,6 +605,10 @@
                  (dispatch-egress-op (j-str v "id" "") op v))
                 ((fx= (string-find op "dx_" 0) 0)
                  (dispatch-dx-op (j-str v "id" "") op v))
+                ((fx= (string-find op "hunk_" 0) 0)
+                 (dispatch-hunk-op (j-str v "id" "") op v))
+                ((fx= (string-find op "ckpt_" 0) 0)
+                 (dispatch-ckpt-op (j-str v "id" "") op v))
                 (t (dispatch-op (j-str v "id" "") op v)))))))))
 
   ;; Persistent stdio JSONL server loop (exits cleanly on EOF).
@@ -496,7 +620,7 @@
           (print (handle-kernel-line ln))
           (serve-kernel-stdio)))))
 
-  ;; Verify all 30 kernel JSONL ops in-process.
+  ;; Verify all 36 kernel JSONL ops in-process.
   (def run-kernel-self-check () -> bool
     (let ((r1 (handle-kernel-line "{\"id\":\"1\",\"op\":\"ping\"}"))
           (r2 (handle-kernel-line "{\"id\":\"2\",\"op\":\"plan_connect\",\"provider\":\"deepseek\",\"model\":\"deepseek-flash\",\"apiBase\":\"https://api.deepseek.com\",\"apiDialect\":\"openai\",\"apiKeyEnv\":\"DEEPSEEK_API_KEY\",\"hasKey\":false,\"mode\":\"plan\",\"workspace\":\".\",\"allowBash\":true,\"sandboxMode\":\"auto\",\"sandboxNetAllow\":false,\"skillsDir\":\"/sk\",\"allowWebFetch\":true}"))
@@ -527,7 +651,13 @@
           (r27 (handle-kernel-line "{\"id\":\"27\",\"op\":\"dx_route\",\"intent\":\"codegraph\"}"))
           (r28 (handle-kernel-line "{\"id\":\"28\",\"op\":\"dx_template\",\"ade\":\"codex\",\"binPath\":\"/opt/ade\",\"workspace\":\"/ws\"}"))
           (r29 (handle-kernel-line "{\"id\":\"29\",\"op\":\"dx_remediate\",\"code\":\"unknown_tool\",\"detail\":\"foo\"}"))
-          (r30 (handle-kernel-line "{\"id\":\"30\",\"op\":\"dx_secret_free\",\"text\":\"key=sk-1234\"}")))
+          (r30 (handle-kernel-line "{\"id\":\"30\",\"op\":\"dx_secret_free\",\"text\":\"key=sk-1234\"}"))
+          (r31 (handle-kernel-line "{\"id\":\"31\",\"op\":\"hunk_list\",\"diff\":\"--- a/x.txt\\n+++ b/x.txt\\n@@ -1,2 +1,2 @@\\n a\\n-b\\n+c\\n\"}"))
+          (r32 (handle-kernel-line "{\"id\":\"32\",\"op\":\"hunk_apply\",\"diff\":\"--- a/x.txt\\n+++ b/x.txt\\n@@ -1,2 +1,2 @@\\n a\\n-b\\n+c\\n\",\"lineCount\":2,\"l0\":\"a\",\"l1\":\"b\",\"selCount\":1,\"sel0\":0}"))
+          (r33 (handle-kernel-line "{\"id\":\"33\",\"op\":\"ckpt_can_add\",\"storeCount\":1,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"init\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"candId\":\"c2\",\"candParentId\":\"c1\",\"candSeq\":2,\"candTimestamp\":20,\"candLabel\":\"next\",\"candFilesCount\":2,\"candBytesEstimate\":150,\"maxCount\":5,\"maxBytes\":500}"))
+          (r34 (handle-kernel-line "{\"id\":\"34\",\"op\":\"ckpt_prune\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":2,\"c1.bytesEstimate\":150,\"maxCount\":1,\"maxBytes\":500}"))
+          (r35 (handle-kernel-line "{\"id\":\"35\",\"op\":\"ckpt_rollback\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":2,\"c1.bytesEstimate\":150,\"targetId\":\"c1\"}"))
+          (r36 (handle-kernel-line "{\"id\":\"36\",\"op\":\"ckpt_compare\",\"storeCount\":2,\"c0.id\":\"c1\",\"c0.parentId\":\"\",\"c0.seq\":1,\"c0.timestamp\":10,\"c0.label\":\"a\",\"c0.filesCount\":1,\"c0.bytesEstimate\":100,\"c1.id\":\"c2\",\"c1.parentId\":\"c1\",\"c1.seq\":2,\"c1.timestamp\":20,\"c1.label\":\"b\",\"c1.filesCount\":3,\"c1.bytesEstimate\":250,\"fromId\":\"c1\",\"toId\":\"c2\"}")))
       (and (fx>= (string-find r1 "\"agul-desktop-pure-alien\"" 0) 0)
            (fx>= (string-find r2 "\"liveLlmEnabled\":false" 0) 0)
            (fx< (string-find r2 "--api-base" 0) 0)
@@ -557,7 +687,7 @@
            (fx>= (string-find r21 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r22 "\"phase\":\"halted\"" 0) 0)
            (fx>= (string-find r23 "\"capsNoneZeroEgressProof\":\"caps-none-zero-egress-verified\"" 0) 0)
-           (fx>= (string-find r23 "\"pluginCount\":17" 0) 0)
+           (fx>= (string-find r23 "\"pluginCount\":19" 0) 0)
            (fx>= (string-find r24 "\"rule\":\"egress-cap-mismatch\"" 0) 0)
            (fx< (string-find r25 "idle-server-7" 0) 0)
            (fx>= (string-find r25 "[{\"id\":\"idle-server-8\"" 0) 0)
@@ -566,4 +696,11 @@
            (fx>= (string-find r27 "\"ade_codegraph\"" 0) 0)
            (fx>= (string-find r28 "\"format\":\"toml\"" 0) 0)
            (fx>= (string-find r29 "\"code\":\"unknown_tool\"" 0) 0)
-           (fx>= (string-find r30 "\"secretFree\":false" 0) 0)))))
+           (fx>= (string-find r30 "\"secretFree\":false" 0) 0)
+           (fx>= (string-find r31 "\"count\":1" 0) 0)
+           (fx>= (string-find r32 "\"appliedCount\":1" 0) 0)
+           (fx>= (string-find r32 "\"lines\":[\"a\",\"c\"]" 0) 0)
+           (fx>= (string-find r33 "\"allowed\":true" 0) 0)
+           (fx>= (string-find r34 "\"dropIds\":[\"c1\"]" 0) 0)
+           (fx>= (string-find r35 "\"rule\":\"ckpt-rollback-ok\"" 0) 0)
+           (fx>= (string-find r36 "\"bytesDelta\":150" 0) 0)))))

@@ -1,0 +1,270 @@
+;;; src/plugins/checkpoint_store.aln -- Pure-Alien (--strict-types --caps none)
+;;; shadow checkpoint metadata DAG with bounded count/byte pruning, rollback planning,
+;;; and checkpoint pair comparison.
+
+(module checkpoint_store
+  (export
+    Checkpoint make-checkpoint
+    checkpoint-id checkpoint-parent-id checkpoint-seq checkpoint-timestamp
+    checkpoint-label checkpoint-files-count checkpoint-bytes-estimate
+    CheckpointVerdict make-checkpointverdict
+    checkpointverdict-ok checkpointverdict-rule checkpointverdict-reason
+    PrunePlan make-pruneplan
+    pruneplan-ok pruneplan-keep-ids pruneplan-drop-ids
+    pruneplan-kept-bytes pruneplan-dropped-bytes
+    RollbackPlan make-rollbackplan
+    rollbackplan-ok rollbackplan-rule rollbackplan-target-id
+    rollbackplan-restore-path rollbackplan-dropped-ids rollbackplan-reason
+    ComparePlan make-compareplan
+    compareplan-ok compareplan-rule compareplan-from-id compareplan-to-id
+    compareplan-seq-delta compareplan-files-delta compareplan-bytes-delta compareplan-reason
+    valid-checkpoint-id-p find-checkpoint total-bytes dag-valid-p
+    can-add-p prune-plan rollback-plan compare-pair)
+
+  ;; Shadow checkpoint metadata node forming a parent-linked DAG.
+  (struct Checkpoint
+    (id str)
+    (parent-id str)
+    (seq i64)
+    (timestamp i64)
+    (label str)
+    (files-count i64)
+    (bytes-estimate i64))
+
+  ;; Validation verdict for checkpoint admission.
+  (struct CheckpointVerdict
+    (ok bool)
+    (rule str)
+    (reason str))
+
+  ;; Deterministic retention plan keeping newest checkpoints within count and byte caps.
+  (struct PrunePlan
+    (ok bool)
+    (keep-ids (list str))
+    (drop-ids (list str))
+    (kept-bytes i64)
+    (dropped-bytes i64))
+
+  ;; Plan for rolling back to a target checkpoint along a verified ancestor chain.
+  (struct RollbackPlan
+    (ok bool)
+    (rule str)
+    (target-id str)
+    (restore-path (list str))
+    (dropped-ids (list str))
+    (reason str))
+
+  ;; Metadata comparison between two verified checkpoints.
+  (struct ComparePlan
+    (ok bool)
+    (rule str)
+    (from-id str)
+    (to-id str)
+    (seq-delta i64)
+    (files-delta i64)
+    (bytes-delta i64)
+    (reason str))
+
+  ;; Reject control chars, whitespace, '/', and '\' inside checkpoint IDs.
+  (def- id-bytes-ok-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx= b 127) (fx= b 47) (fx= b 92))
+          nil
+          (id-bytes-ok-p s (fx+ i 1) n)))))
+
+  ;; Return true if checkpoint id is non-empty, <= 64 bytes, safe, and has no "..".
+  (def valid-checkpoint-id-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx> n 0)
+           (fx<= n 64)
+           (id-bytes-ok-p id 0 n)
+           (fx< (string-find id ".." 0) 0))))
+
+  ;; Return singleton list containing matching checkpoint, or nil if missing.
+  (def find-checkpoint ((store (list Checkpoint)) (id str)) -> (list Checkpoint)
+    (cond
+      ((null store) nil)
+      ((equal (checkpoint-id (car store)) id) (list (car store)))
+      (t (find-checkpoint (cdr store) id))))
+
+  ;; Sum bytes-estimate across all checkpoints in store.
+  (def- total-bytes-loop ((store (list Checkpoint)) (acc i64)) -> i64
+    (if (null store)
+      acc
+      (total-bytes-loop (cdr store) (fx+ acc (checkpoint-bytes-estimate (car store))))))
+
+  ;; Return total estimated bytes across store.
+  (def total-bytes ((store (list Checkpoint))) -> i64
+    (total-bytes-loop store 0))
+
+  ;; Return true when checkpoint numeric metadata fields are non-negative.
+  (def- meta-nonneg-p ((cp Checkpoint)) -> bool
+    (and (fx>= (checkpoint-seq cp) 0)
+         (fx>= (checkpoint-timestamp cp) 0)
+         (fx>= (checkpoint-files-count cp) 0)
+         (fx>= (checkpoint-bytes-estimate cp) 0)))
+
+  ;; Return true if id appears in ids.
+  (def- member-str-p ((id str) (ids (list str))) -> bool
+    (cond
+      ((null ids) nil)
+      ((equal id (car ids)) t)
+      (t (member-str-p id (cdr ids)))))
+
+  ;; Walk parent chain from id back to root ("") within max-steps to detect orphans/cycles.
+  (def- chain-acyclic-p ((store (list Checkpoint)) (id str) (steps i64)) -> bool
+    (cond
+      ((fx= (len id) 0) t)
+      ((fx<= steps 0) nil)
+      (t
+       (let ((found (find-checkpoint store id)))
+         (if (null found)
+           nil
+           (chain-acyclic-p store (checkpoint-parent-id (car found)) (fx- steps 1)))))))
+
+  ;; Check every node in rem has a valid unique id, non-negative metadata, and acyclic chain.
+  (def- dag-nodes-ok-p ((full (list Checkpoint)) (rem (list Checkpoint))
+                        (seen (list str)) (limit i64)) -> bool
+    (if (null rem)
+      t
+      (let* ((cp (car rem))
+             (cid (checkpoint-id cp)))
+        (if (or (not (valid-checkpoint-id-p cid))
+                (member-str-p cid seen)
+                (not (meta-nonneg-p cp))
+                (not (chain-acyclic-p full cid limit)))
+          nil
+          (dag-nodes-ok-p full (cdr rem) (cons cid seen) limit)))))
+
+  ;; Return true when store forms a valid acyclic checkpoint metadata DAG.
+  (def dag-valid-p ((store (list Checkpoint))) -> bool
+    (dag-nodes-ok-p store store nil (len store)))
+
+  ;; Decide whether cand may be added to store within max-count and max-bytes caps.
+  (def can-add-p ((store (list Checkpoint)) (cand Checkpoint)
+                  (max-count i64) (max-bytes i64)) -> CheckpointVerdict
+    (let ((cid (checkpoint-id cand))
+          (pid (checkpoint-parent-id cand))
+          (est (checkpoint-bytes-estimate cand)))
+      (cond
+        ((or (fx<= max-count 0) (fx<= max-bytes 0))
+         (make-checkpointverdict nil "ckpt-invalid-limits" "limits must be positive"))
+        ((not (valid-checkpoint-id-p cid))
+         (make-checkpointverdict nil "ckpt-invalid-id" "invalid checkpoint id"))
+        ((not (meta-nonneg-p cand))
+         (make-checkpointverdict nil "ckpt-invalid-meta" "negative checkpoint metadata"))
+        ((not (null (find-checkpoint store cid)))
+         (make-checkpointverdict nil "ckpt-duplicate-id" "duplicate checkpoint id"))
+        ((and (fx> (len pid) 0) (null (find-checkpoint store pid)))
+         (make-checkpointverdict nil "ckpt-orphan-parent" "parent checkpoint missing"))
+        ((fx> est max-bytes)
+         (make-checkpointverdict nil "ckpt-exceeds-cap" "checkpoint exceeds byte cap"))
+        ((fx> (fx+ (len store) 1) max-count)
+         (make-checkpointverdict nil "ckpt-count-cap" "checkpoint count cap reached"))
+        ((fx> (fx+ (total-bytes store) est) max-bytes)
+         (make-checkpointverdict nil "ckpt-bytes-cap" "checkpoint byte cap reached"))
+        (t (make-checkpointverdict t "ckpt-ok" "checkpoint admitted")))))
+
+  ;; Return true if checkpoint a is newer than b (seq desc, timestamp desc).
+  (def- newer-p ((a Checkpoint) (b Checkpoint)) -> bool
+    (let ((sa (checkpoint-seq a))
+          (sb (checkpoint-seq b)))
+      (or (fx> sa sb)
+          (and (fx= sa sb) (fx> (checkpoint-timestamp a) (checkpoint-timestamp b))))))
+
+  ;; Insert cp into sorted list ordered newest-first.
+  (def- insert-newest ((cp Checkpoint) (sorted (list Checkpoint))) -> (list Checkpoint)
+    (cond
+      ((null sorted) (list cp))
+      ((newer-p cp (car sorted)) (cons cp sorted))
+      (t (cons (car sorted) (insert-newest cp (cdr sorted))))))
+
+  ;; Insertion-sort store newest-first for deterministic pruning.
+  (def- sort-newest ((store (list Checkpoint)) (acc (list Checkpoint))) -> (list Checkpoint)
+    (if (null store)
+      acc
+      (sort-newest (cdr store) (insert-newest (car store) acc))))
+
+  ;; Partition newest-first checkpoints into keep and drop sets under count and byte caps.
+  (def- prune-loop ((items (list Checkpoint)) (max-count i64) (max-bytes i64)
+                    (keep (list str)) (drop (list str))
+                    (kept-n i64) (kept-b i64) (drop-b i64)) -> PrunePlan
+    (if (null items)
+      (make-pruneplan t (reverse keep) (reverse drop) kept-b drop-b)
+      (let* ((cp (car items))
+             (cid (checkpoint-id cp))
+             (sz (checkpoint-bytes-estimate cp)))
+        (if (and (fx>= sz 0)
+                 (fx< kept-n max-count)
+                 (fx<= (fx+ kept-b sz) max-bytes))
+          (prune-loop (cdr items) max-count max-bytes
+                      (cons cid keep) drop (fx+ kept-n 1) (fx+ kept-b sz) drop-b)
+          (prune-loop (cdr items) max-count max-bytes
+                      keep (cons cid drop) kept-n kept-b (fx+ drop-b sz))))))
+
+  ;; Compute deterministic retention plan bounded by max-count and max-bytes.
+  (def prune-plan ((store (list Checkpoint)) (max-count i64) (max-bytes i64)) -> PrunePlan
+    (if (or (fx< max-count 0) (fx< max-bytes 0))
+      (make-pruneplan nil nil nil 0 0)
+      (prune-loop (sort-newest store nil) max-count max-bytes nil nil 0 0 0)))
+
+  ;; Build ancestor chain from id back to root in target-to-root order.
+  ;; Caller (rollback-plan) guarantees store is a valid acyclic DAG.
+  (def- build-restore-path ((store (list Checkpoint)) (id str) (acc (list str))) -> (list str)
+    (if (fx= (len id) 0)
+      (reverse acc)
+      (let ((found (find-checkpoint store id)))
+        (if (null found)
+          (reverse acc)
+          (build-restore-path store (checkpoint-parent-id (car found)) (cons id acc))))))
+
+  ;; Collect checkpoint IDs strictly newer than target-seq.
+  (def- collect-newer-ids ((store (list Checkpoint)) (target-seq i64)
+                           (acc (list str))) -> (list str)
+    (if (null store)
+      (reverse acc)
+      (let* ((cp (car store))
+             (next-acc (if (fx> (checkpoint-seq cp) target-seq)
+                         (cons (checkpoint-id cp) acc)
+                         acc)))
+        (collect-newer-ids (cdr store) target-seq next-acc))))
+
+  ;; Build a verified rollback plan for target-id, rejecting missing targets or corrupt DAGs.
+  (def rollback-plan ((store (list Checkpoint)) (target-id str)) -> RollbackPlan
+    (cond
+      ((not (valid-checkpoint-id-p target-id))
+       (make-rollbackplan nil "ckpt-invalid-id" target-id nil nil "invalid target id"))
+      ((not (dag-valid-p store))
+       (make-rollbackplan nil "ckpt-corrupt-dag" target-id nil nil "cycle or orphan in dag"))
+      (t
+       (let ((found (find-checkpoint store target-id)))
+         (if (null found)
+           (make-rollbackplan nil "ckpt-missing" target-id nil nil "target checkpoint missing")
+           (let* ((target (car found))
+                  (path (build-restore-path store target-id nil))
+                  (dropped (collect-newer-ids store (checkpoint-seq target) nil)))
+             (make-rollbackplan t "ckpt-rollback-ok" target-id path dropped "rollback ready")))))))
+
+  ;; Compare metadata deltas between two existing checkpoints in store.
+  (def compare-pair ((store (list Checkpoint)) (from-id str) (to-id str)) -> ComparePlan
+    (cond
+      ((or (not (valid-checkpoint-id-p from-id)) (not (valid-checkpoint-id-p to-id)))
+       (make-compareplan nil "ckpt-invalid-id" from-id to-id 0 0 0 "invalid checkpoint id"))
+      (t
+       (let ((a (find-checkpoint store from-id))
+             (b (find-checkpoint store to-id)))
+         (cond
+           ((null a)
+            (make-compareplan nil "ckpt-missing-from" from-id to-id 0 0 0 "from checkpoint missing"))
+           ((null b)
+            (make-compareplan nil "ckpt-missing-to" from-id to-id 0 0 0 "to checkpoint missing"))
+           (t
+            (let ((ca (car a))
+                  (cb (car b)))
+              (make-compareplan t "ckpt-compare-ok" from-id to-id
+                                (fx- (checkpoint-seq cb) (checkpoint-seq ca))
+                                (fx- (checkpoint-files-count cb) (checkpoint-files-count ca))
+                                (fx- (checkpoint-bytes-estimate cb) (checkpoint-bytes-estimate ca))
+                                "comparison ready")))))))))

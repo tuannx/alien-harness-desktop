@@ -824,6 +824,22 @@ enum AlienHarnessADEntry {
       exit(rc)
     }
 
+    if args.contains("--run-batch") {
+      guard let specPath = flagValue("--run-batch", in: args), !specPath.isEmpty, !specPath.hasPrefix("--") else {
+        print("{\"ok\":false,\"error\":\"missing_batch_spec_path\"}")
+        exit(1)
+      }
+      let out = runBatchSpec(specPath: specPath, defaultWorkspace: workspace)
+      print(out.json)
+      exit(out.ok ? 0 : 1)
+    }
+
+    if args.contains("--smoke-hunk-checkpoint") {
+      let harness = explicitHarness ?? defaultHarness
+      let rc = MainActor.assumeIsolated { runSmokeHunkCheckpoint(harnessPath: harness, workspace: workspace) }
+      exit(rc)
+    }
+
     if args.contains("--smoke-import") {
       let sem = DispatchSemaphore(value: 0)
       final class CodeBox: @unchecked Sendable { var code: Int32 = 1 }
@@ -1130,6 +1146,341 @@ enum AlienHarnessADEntry {
     }
   }
 
+  private static func currentPeakRssMiB() -> Double {
+    var ru = rusage()
+    guard getrusage(RUSAGE_SELF, &ru) == 0 else { return 0.0 }
+    return Double(ru.ru_maxrss) / (1024.0 * 1024.0)
+  }
+
+  private static func isSafeRelativePath(_ rel: String) -> Bool {
+    guard !rel.isEmpty, !rel.hasPrefix("/") else { return false }
+    guard !rel.utf8.contains(where: { $0 < 32 || $0 == 127 || $0 == 92 }) else { return false }
+    let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    return !parts.contains("..")
+  }
+
+  private static func parseCheckpointsArray(_ raw: Any?) -> [AgulCheckpointRecord]? {
+    guard let arr = raw as? [[String: Any]] else { return nil }
+    var out: [AgulCheckpointRecord] = []
+    for item in arr {
+      guard let id = item["id"] as? String,
+            let seq = item["seq"] as? Int,
+            let bytes = item["bytesEstimate"] as? Int else {
+        return nil
+      }
+      out.append(AgulCheckpointRecord(
+        id: id,
+        parentId: (item["parentId"] as? String) ?? "",
+        seq: seq,
+        timestamp: (item["timestamp"] as? Int) ?? 0,
+        label: (item["label"] as? String) ?? "",
+        filesCount: (item["filesCount"] as? Int) ?? 0,
+        bytesEstimate: bytes
+      ))
+    }
+    return out
+  }
+
+  /// Headless OpenCode-style batch CI runner executing strictly allowlisted local read/check/smoke actions.
+  /// Never executes arbitrary shell commands.
+  private static func runBatchSpec(specPath: String, defaultWorkspace: String) -> (ok: Bool, json: String, wallMs: Double, peakRssMiB: Double) {
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    func finish(ok: Bool, results: [[String: Any]], error: String? = nil) -> (ok: Bool, json: String, wallMs: Double, peakRssMiB: Double) {
+      let wallMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+      let rss = currentPeakRssMiB()
+      let passed = results.filter { ($0["ok"] as? Bool) == true }.count
+      let failed = results.count - passed
+      var payload: [String: Any] = [
+        "ok": ok && failed == 0 && !results.isEmpty,
+        "results": results,
+        "passedCount": passed,
+        "failedCount": failed,
+        "wallMs": (wallMs * 100.0).rounded() / 100.0,
+        "peakRssMiB": (rss * 100.0).rounded() / 100.0,
+      ]
+      if let err = error { payload["error"] = err }
+      let enc = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes]))
+        .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false,\"error\":\"encode_failed\"}"
+      return (payload["ok"] as? Bool ?? false, enc, wallMs, rss)
+    }
+
+    guard !specPath.utf8.contains(where: { $0 < 32 || $0 == 127 }),
+          !specPath.split(separator: "/").contains("..") else {
+      return finish(ok: false, results: [], error: "invalid_spec_path")
+    }
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: specPath)),
+          let spec = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let actions = spec["actions"] as? [[String: Any]] else {
+      return finish(ok: false, results: [], error: "invalid_spec_json")
+    }
+    guard !actions.isEmpty else {
+      return finish(ok: false, results: [], error: "empty_actions")
+    }
+
+    let rawWs = (spec["workspace"] as? String) ?? defaultWorkspace
+    guard !rawWs.utf8.contains(where: { $0 < 32 || $0 == 127 }),
+          !rawWs.split(separator: "/").contains("..") else {
+      return finish(ok: false, results: [], error: "invalid_workspace")
+    }
+    let wsUrl = URL(fileURLWithPath: rawWs).standardizedFileURL
+    let kernel = AgulDesktopKernel(workspacePath: wsUrl.path)
+    var results: [[String: Any]] = []
+    var allOk = kernel.isPureAlienActive
+
+    for (idx, act) in actions.enumerated() {
+      let id = (act["id"] as? String) ?? "step-\(idx)"
+      let kind = ((act["type"] as? String) ?? "").lowercased()
+      switch kind {
+      case "egress_audit":
+        let a = kernel.egressAudit()
+        let ok = a.ok && a.valid
+        if !ok { allOk = false }
+        results.append(["id": id, "type": kind, "ok": ok, "rule": a.rule, "pluginCount": a.pluginCount, "proof": a.proof])
+      case "grailguard_check":
+        let checkKind = ((act["kind"] as? String) ?? "command").lowercased()
+        let content = (act["content"] as? String) ?? ""
+        let v: AgulGuardVerdict
+        if checkKind == "text" {
+          v = kernel.ggScanText(text: content)
+        } else if checkKind == "skill" {
+          v = kernel.ggVetSkill(skillId: (act["skillId"] as? String) ?? "batch", sourceUrl: (act["sourceUrl"] as? String) ?? "builtin", body: content, autoInstall: false)
+        } else {
+          // Policy inspection only: allowTerminal is forced false so batch checks never permit shell execution.
+          v = kernel.ggCheckCommand(command: content, allowTerminal: false, sandboxActive: true)
+        }
+        let expect = ((act["expect"] as? String) ?? "any").lowercased()
+        let ok = (expect == "any") ? true : (v.decision == expect)
+        if !ok { allOk = false }
+        results.append(["id": id, "type": kind, "ok": ok, "decision": v.decision, "rule": v.ruleId, "reason": v.reason])
+      case "hunk_list":
+        let diff = (act["diff"] as? String) ?? ""
+        let res = kernel.hunkList(diff: diff)
+        let ok = res.ok && res.valid
+        if !ok { allOk = false }
+        results.append(["id": id, "type": kind, "ok": ok, "count": res.count, "error": res.error])
+      case "hunk_apply":
+        let diff = (act["diff"] as? String) ?? ""
+        let lines = (act["lines"] as? [String]) ?? []
+        let sel = (act["selected"] as? [Int]) ?? []
+        let res = kernel.hunkApply(diff: diff, originalLines: lines, selectedIndices: sel)
+        let ok = res.ok && res.applied
+        if !ok { allOk = false }
+        results.append(["id": id, "type": kind, "ok": ok, "appliedCount": res.appliedCount, "lines": res.lines, "error": res.error])
+      case "checkpoint_prune":
+        guard let store = parseCheckpointsArray(act["store"]),
+              let maxCount = act["maxCount"] as? Int,
+              let maxBytes = act["maxBytes"] as? Int else {
+          allOk = false
+          results.append(["id": id, "type": kind, "ok": false, "rule": "batch-invalid-args", "error": "invalid store or limits"])
+          continue
+        }
+        let pp = kernel.ckptPrune(store: store, maxCount: maxCount, maxBytes: maxBytes)
+        let ok = pp.ok && pp.valid
+        if !ok { allOk = false }
+        results.append(["id": id, "type": kind, "ok": ok, "keepIds": pp.keepIds, "dropIds": pp.dropIds, "keptBytes": pp.keptBytes])
+      case "checkpoint_rollback_plan":
+        guard let store = parseCheckpointsArray(act["store"]),
+              let targetId = act["targetId"] as? String else {
+          allOk = false
+          results.append(["id": id, "type": kind, "ok": false, "rule": "batch-invalid-args", "error": "invalid store or targetId"])
+          continue
+        }
+        let rb = kernel.ckptRollback(store: store, targetId: targetId)
+        let ok = rb.ok && rb.valid
+        if !ok { allOk = false }
+        results.append(["id": id, "type": kind, "ok": ok, "rule": rb.rule, "restorePath": rb.restorePath, "droppedIds": rb.droppedIds])
+      case "checkpoint_compare":
+        guard let store = parseCheckpointsArray(act["store"]),
+              let fromId = act["fromId"] as? String,
+              let toId = act["toId"] as? String else {
+          allOk = false
+          results.append(["id": id, "type": kind, "ok": false, "rule": "batch-invalid-args", "error": "invalid store or ids"])
+          continue
+        }
+        let cm = kernel.ckptCompare(store: store, fromId: fromId, toId: toId)
+        let ok = cm.ok && cm.valid
+        if !ok { allOk = false }
+        results.append(["id": id, "type": kind, "ok": ok, "rule": cm.rule, "seqDelta": cm.seqDelta, "bytesDelta": cm.bytesDelta])
+      case "read_file":
+        guard let rel = act["path"] as? String, isSafeRelativePath(rel) else {
+          allOk = false
+          results.append(["id": id, "type": kind, "ok": false, "rule": "batch-path-denied", "error": "unsafe relative path"])
+          continue
+        }
+        let fileUrl = wsUrl.appendingPathComponent(rel)
+        guard !isSymlink(atPath: fileUrl.path),
+              isStrictlyWithin(fileUrl, root: wsUrl),
+              let content = try? String(contentsOf: fileUrl, encoding: .utf8) else {
+          allOk = false
+          results.append(["id": id, "type": kind, "ok": false, "rule": "batch-read-failed", "error": "file unavailable or symlink rejected"])
+          continue
+        }
+        results.append(["id": id, "type": kind, "ok": true, "path": rel, "bytes": content.utf8.count, "preview": ADESecretMasker.mask(String(content.prefix(120)))])
+      case "check_spec":
+        let specFile = wsUrl.appendingPathComponent("agul/ade_spec.json")
+        guard !isSymlink(atPath: specFile.path),
+              let d = try? Data(contentsOf: specFile),
+              let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let panes = obj["panes"] as? [[String: Any]], !panes.isEmpty else {
+          allOk = false
+          results.append(["id": id, "type": kind, "ok": false, "rule": "batch-spec-invalid", "error": "missing or invalid agul/ade_spec.json"])
+          continue
+        }
+        results.append(["id": id, "type": kind, "ok": true, "panes": panes.count])
+      default:
+        // Fail closed: arbitrary shell/exec/unknown action types are strictly denied.
+        allOk = false
+        results.append(["id": id, "type": kind, "ok": false, "rule": "batch-action-denied", "error": "action not in safe batch allowlist"])
+      }
+    }
+    return finish(ok: allOk, results: results)
+  }
+
+  @MainActor
+  private static func runSmokeHunkCheckpoint(harnessPath: String, workspace: String) -> Int32 {
+    let kernel = AgulDesktopKernel(workspacePath: workspace)
+    let router = DualProtocolRouter(
+      harnessPath: harnessPath,
+      workspacePath: workspace,
+      catalogProviders: ModelCatalogStore.builtinDefaults,
+      defaultProvider: "deepseek",
+      defaultModel: "deepseek-flash",
+      agulKernel: kernel
+    )
+
+    let diff = """
+    --- a/demo.txt
+    +++ b/demo.txt
+    @@ -1,3 +1,3 @@
+     one
+    -two
+    +TWO
+     three
+    @@ -5,2 +5,3 @@
+     five
+    +five-b
+     six
+    """
+    let orig = ["one", "two", "three", "four", "five", "six"]
+
+    // 1. Kernel hunk_diff checks (valid selective apply + fail-closed rejections).
+    let hl = kernel.hunkList(diff: diff)
+    let ha = kernel.hunkApply(diff: diff, originalLines: orig, selectedIndices: [0])
+    let hTrav = kernel.hunkList(diff: "--- a/../secret\n+++ b/demo.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n")
+    let hAbs = kernel.hunkList(diff: "--- a/demo.txt\n+++ /etc/passwd\n@@ -1,1 +1,1 @@\n-a\n+b\n")
+    let hMalformed = kernel.hunkList(diff: "--- a/demo.txt\n+++ b/demo.txt\n@@ bad @@\n-a\n+b\n")
+    let hRange = kernel.hunkApply(diff: diff, originalLines: orig, selectedIndices: [9])
+    let hMismatch = kernel.hunkApply(diff: diff, originalLines: ["X", "two", "three", "four", "five", "six"], selectedIndices: [0])
+    let hunkKernelOk = hl.valid && hl.count == 2
+      && ha.applied && ha.appliedCount == 1 && ha.lines[1] == "TWO" && ha.lines.count == 6
+      && !hTrav.valid && !hAbs.valid && !hMalformed.valid
+      && !hRange.applied && !hMismatch.applied
+
+    // 2. Kernel checkpoint_store checks (admit, reject orphan/cap, prune, rollback, compare).
+    let s1 = AgulCheckpointRecord(id: "c1", parentId: "", seq: 1, timestamp: 100, label: "init", filesCount: 1, bytesEstimate: 400)
+    let s2 = AgulCheckpointRecord(id: "c2", parentId: "c1", seq: 2, timestamp: 200, label: "mid", filesCount: 2, bytesEstimate: 600)
+    let s3 = AgulCheckpointRecord(id: "c3", parentId: "c2", seq: 3, timestamp: 300, label: "top", filesCount: 4, bytesEstimate: 800)
+    let cyc = [
+      AgulCheckpointRecord(id: "a", parentId: "b", seq: 1, timestamp: 10, label: "x", filesCount: 1, bytesEstimate: 10),
+      AgulCheckpointRecord(id: "b", parentId: "a", seq: 2, timestamp: 20, label: "y", filesCount: 1, bytesEstimate: 10),
+    ]
+    let ckAdd = kernel.ckptCanAdd(store: [s1], candidate: s2, maxCount: 3, maxBytes: 2000)
+    let ckOrph = kernel.ckptCanAdd(store: [s1], candidate: s3, maxCount: 3, maxBytes: 2000)
+    let ckCap = kernel.ckptCanAdd(store: [s1, s2], candidate: s3, maxCount: 2, maxBytes: 2000)
+    let ckPrune = kernel.ckptPrune(store: [s1, s2, s3], maxCount: 2, maxBytes: 1500)
+    let ckRb = kernel.ckptRollback(store: [s1, s2, s3], targetId: "c1")
+    let ckRbCyc = kernel.ckptRollback(store: cyc, targetId: "a")
+    let ckCmp = kernel.ckptCompare(store: [s1, s2, s3], fromId: "c1", toId: "c3")
+    let ckCmpMiss = kernel.ckptCompare(store: [s1], fromId: "c1", toId: "missing")
+    let ckKernelOk = ckAdd.allowed && !ckOrph.allowed && ckOrph.rule == "ckpt-orphan-parent"
+      && !ckCap.allowed && ckCap.rule == "ckpt-count-cap"
+      && ckPrune.valid && ckPrune.keepIds == ["c3", "c2"] && ckPrune.dropIds == ["c1"]
+      && ckRb.valid && ckRb.restorePath == ["c1"] && ckRb.droppedIds == ["c2", "c3"]
+      && !ckRbCyc.valid && ckRbCyc.rule == "ckpt-corrupt-dag"
+      && ckCmp.valid && ckCmp.seqDelta == 2 && ckCmp.filesDelta == 3 && ckCmp.bytesDelta == 400
+      && !ckCmpMiss.valid
+
+    // 3. MCP tools ade_hunk_review + ade_checkpoint.
+    let mcpTools = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").responses.first ?? ""
+    let diffJson = (try? JSONSerialization.data(withJSONObject: ["action": "list", "diff": diff], options: [])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    let applyJson = (try? JSONSerialization.data(withJSONObject: ["action": "apply", "diff": diff, "lines": orig, "selected": [1]], options: [])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+    let rHList = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_hunk_review\",\"arguments\":\(diffJson)}}").responses.first ?? ""
+    let rHApply = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_hunk_review\",\"arguments\":\(applyJson)}}").responses.first ?? ""
+    let rC1 = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_checkpoint\",\"arguments\":{\"action\":\"create\",\"id\":\"c1\",\"filesCount\":1,\"bytesEstimate\":400,\"maxCount\":2,\"maxBytes\":1200}}}").responses.first ?? ""
+    let rC2 = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_checkpoint\",\"arguments\":{\"action\":\"create\",\"id\":\"c2\",\"filesCount\":3,\"bytesEstimate\":600,\"maxCount\":2,\"maxBytes\":1200}}}").responses.first ?? ""
+    let rC3Cap = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_checkpoint\",\"arguments\":{\"action\":\"create\",\"id\":\"c3\",\"filesCount\":4,\"bytesEstimate\":100,\"maxCount\":2,\"maxBytes\":1200}}}").responses.first ?? ""
+    let rCmp = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_checkpoint\",\"arguments\":{\"action\":\"compare\",\"fromId\":\"c1\",\"toId\":\"c2\"}}}").responses.first ?? ""
+    let rRb = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_checkpoint\",\"arguments\":{\"action\":\"rollback_plan\",\"targetId\":\"c1\"}}}").responses.first ?? ""
+    let rPrune = router.handleMcpLine("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"ade_checkpoint\",\"arguments\":{\"action\":\"prune\",\"maxCount\":1,\"maxBytes\":1000,\"apply\":true}}}").responses.first ?? ""
+    let mcpOk = mcpTools.contains("ade_hunk_review") && mcpTools.contains("ade_checkpoint")
+      && rHList.contains("\\\"count\\\":2")
+      && rHApply.contains("five-b")
+      && rC1.contains("\\\"count\\\":1")
+      && rC2.contains("\\\"count\\\":2")
+      && rC3Cap.contains("ckpt-count-cap")
+      && rCmp.contains("\\\"bytesDelta\\\":200")
+      && rRb.contains("ckpt-rollback-ok")
+      && rPrune.contains("\\\"applied\\\":true")
+
+    // 4. Headless --run-batch valid and fail-closed denied specs.
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("ade-batch-smoke-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tmp) }
+    var batchOk = false
+    var batchWallMs = 0.0
+    var batchRssMiB = 0.0
+    do {
+      try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+      let goodSpec: [String: Any] = [
+        "workspace": workspace,
+        "actions": [
+          ["id": "audit", "type": "egress_audit"],
+          ["id": "spec", "type": "check_spec"],
+          ["id": "hunks", "type": "hunk_list", "diff": diff],
+          ["id": "apply", "type": "hunk_apply", "diff": diff, "lines": orig, "selected": [0]],
+          ["id": "prune", "type": "checkpoint_prune", "store": [s1.toDictionary(), s2.toDictionary(), s3.toDictionary()], "maxCount": 2, "maxBytes": 1500],
+          ["id": "gg", "type": "grailguard_check", "kind": "command", "content": "rm -rf /", "expect": "deny"],
+        ],
+      ]
+      let badSpec: [String: Any] = [
+        "workspace": workspace,
+        "actions": [
+          ["id": "evil-shell", "type": "shell", "command": "echo nope"],
+          ["id": "evil-read", "type": "read_file", "path": "../etc/passwd"],
+        ],
+      ]
+      let goodUrl = tmp.appendingPathComponent("good.json")
+      let badUrl = tmp.appendingPathComponent("bad.json")
+      try JSONSerialization.data(withJSONObject: goodSpec, options: []).write(to: goodUrl)
+      try JSONSerialization.data(withJSONObject: badSpec, options: []).write(to: badUrl)
+      let gRes = runBatchSpec(specPath: goodUrl.path, defaultWorkspace: workspace)
+      let bRes = runBatchSpec(specPath: badUrl.path, defaultWorkspace: workspace)
+      batchWallMs = gRes.wallMs
+      batchRssMiB = gRes.peakRssMiB
+      batchOk = gRes.ok && gRes.json.contains("\"failedCount\":0")
+        && !bRes.ok && bRes.json.contains("batch-action-denied") && bRes.json.contains("batch-path-denied")
+    } catch {
+      batchOk = false
+    }
+
+    let ok = kernel.isPureAlienActive && hunkKernelOk && ckKernelOk && mcpOk && batchOk
+    let summary: [String: Any] = [
+      "ok": ok,
+      "agulPureAlienKernel": kernel.isPureAlienActive,
+      "hunkKernelOk": hunkKernelOk,
+      "checkpointKernelOk": ckKernelOk,
+      "mcpToolsOk": mcpOk,
+      "runBatchOk": batchOk,
+      "batchWallMs": (batchWallMs * 100.0).rounded() / 100.0,
+      "batchPeakRssMiB": (batchRssMiB * 100.0).rounded() / 100.0,
+    ]
+    if let d = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
+       let s = String(data: d, encoding: .utf8) {
+      print(s)
+    }
+    return ok ? 0 : 1
+  }
+
   private static func parseJsonObj(_ s: String) -> [String: Any]? {
     guard let d = s.data(using: .utf8) else { return nil }
     return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
@@ -1417,7 +1768,7 @@ enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":17") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":19") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)

@@ -1,0 +1,353 @@
+;;; src/plugins/hunk_diff.aln -- Pure-Alien (--strict-types --caps none)
+;;; unified diff parser, strict path validator, and selective hunk applier.
+
+(module hunk_diff
+  (export
+    DiffHeader make-diffheader
+    diffheader-old-path diffheader-new-path diffheader-valid diffheader-error
+    DiffHunk make-diffhunk
+    diffhunk-index diffhunk-old-start diffhunk-old-count
+    diffhunk-new-start diffhunk-new-count diffhunk-header diffhunk-lines
+    HunkParseResult make-hunkparseresult
+    hunkparseresult-ok hunkparseresult-error hunkparseresult-header hunkparseresult-hunks
+    HunkApplyResult make-hunkapplyresult
+    hunkapplyresult-ok hunkapplyresult-error hunkapplyresult-lines hunkapplyresult-applied-count
+    validate-diff-path strip-diff-prefix
+    list-hunks count-hunks apply-selected-hunks)
+
+  ;; Parsed unified diff file header (--- old, +++ new).
+  (struct DiffHeader
+    (old-path str)
+    (new-path str)
+    (valid bool)
+    (error str))
+
+  ;; One parsed unified diff hunk (@@ -oldStart,oldCount +newStart,newCount @@).
+  (struct DiffHunk
+    (index i64)
+    (old-start i64)
+    (old-count i64)
+    (new-start i64)
+    (new-count i64)
+    (header str)
+    (lines (list str)))
+
+  ;; Result of parsing a unified diff string.
+  (struct HunkParseResult
+    (ok bool)
+    (error str)
+    (header DiffHeader)
+    (hunks (list DiffHunk)))
+
+  ;; Result of applying a selected subset of hunks to original file lines.
+  (struct HunkApplyResult
+    (ok bool)
+    (error str)
+    (lines (list str))
+    (applied-count i64))
+
+  ;; Internal cursor result while parsing a non-negative integer.
+  (struct IntScan
+    (ok bool)
+    (value i64)
+    (next-idx i64))
+
+  ;; Return true when s begins with prefix pfx.
+  (def- starts-with-p ((s str) (pfx str)) -> bool
+    (let ((sn (len s))
+          (pn (len pfx)))
+      (and (fx>= sn pn) (equal (sub s 0 pn) pfx))))
+
+  ;; Strip a single trailing CR (byte 13) for CRLF diff tolerance.
+  (def- strip-cr ((line str)) -> str
+    (let ((n (len line)))
+      (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13))
+        (sub line 0 (fx- n 1))
+        line)))
+
+  ;; Split text on LF (byte 10); ignores an empty tail after a trailing LF.
+  (def- split-lines-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (if (fx> i start) (cons (strip-cr (sub s start i)) acc) acc)))
+      ((fx= (byte s i) 10)
+       (split-lines-loop s (fx+ i 1) (fx+ i 1) n (cons (strip-cr (sub s start i)) acc)))
+      (t (split-lines-loop s (fx+ i 1) start n acc))))
+
+  ;; Split string s into LF-delimited lines.
+  (def- split-lines ((s str)) -> (list str)
+    (split-lines-loop s 0 0 (len s) nil))
+
+  ;; Return true if byte b is a control character (< 32 or 127) or backslash (92).
+  (def- unsafe-path-byte-p ((b i64)) -> bool
+    (or (fx< b 32) (fx= b 127) (fx= b 92)))
+
+  ;; Scan path bytes rejecting control characters, null bytes, and backslashes.
+  (def- path-bytes-ok-p ((path str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((unsafe-path-byte-p (byte path i)) nil)
+      (t (path-bytes-ok-p path (fx+ i 1) n))))
+
+  ;; Return true if path contains a ".." traversal segment.
+  (def- has-parent-traversal-p ((path str)) -> bool
+    (let ((n (len path)))
+      (or (equal path "..")
+          (starts-with-p path "../")
+          (and (fx>= n 3) (equal (sub path (fx- n 3) n) "/.."))
+          (fx>= (string-find path "/../" 0) 0))))
+
+  ;; Strictly validate a relative diff file path.
+  ;; Rejects empty paths, leading '/', '..' traversal, control chars, null bytes, and '\'.
+  (def validate-diff-path ((path str)) -> bool
+    (let ((n (len path)))
+      (and (fx> n 0)
+           (not (fx= (byte path 0) 47))
+           (path-bytes-ok-p path 0 n)
+           (not (has-parent-traversal-p path)))))
+
+  ;; Strip a single leading "a/" or "b/" prefix from a unified diff header path.
+  (def strip-diff-prefix ((raw str) (prefix str)) -> str
+    (if (starts-with-p raw prefix)
+      (sub raw (len prefix) (len raw))
+      raw))
+
+  ;; Parse a header path line matching marker ("--- " or "+++ ") and prefix ("a/" or "b/").
+  (def- parse-header-path ((line str) (marker str) (prefix str)) -> str
+    (if (starts-with-p line marker)
+      (strip-diff-prefix (sub line (len marker) (len line)) prefix)
+      ""))
+
+  ;; Return true if byte b is an ASCII digit ('0'..'9').
+  (def- digit-byte-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Parse consecutive decimal digits starting at i.
+  (def- scan-uint-loop ((s str) (i i64) (n i64) (acc i64) (count i64)) -> IntScan
+    (if (and (fx< i n) (digit-byte-p (byte s i)))
+      (scan-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) (fx+ count 1))
+      (make-intscan (fx> count 0) acc i)))
+
+  ;; Parse an optional ",count" suffix after a hunk range start; defaults count to 1.
+  (def- scan-opt-count ((s str) (i i64) (n i64)) -> IntScan
+    (if (and (fx< i n) (fx= (byte s i) 44))
+      (scan-uint-loop s (fx+ i 1) n 0 0)
+      (make-intscan t 1 i)))
+
+  ;; Parse a hunk header line: @@ -oldStart[,oldCount] +newStart[,newCount] @@[context].
+  (def- parse-hunk-hdr ((line str) (idx i64)) -> (list DiffHunk)
+    (let ((n (len line)))
+      (if (not (starts-with-p line "@@ -"))
+        nil
+        (let ((s1 (scan-uint-loop line 4 n 0 0)))
+          (if (not (intscan-ok s1))
+            nil
+            (let ((c1 (scan-opt-count line (intscan-next-idx s1) n)))
+              (if (not (intscan-ok c1))
+                nil
+                (let ((p1 (intscan-next-idx c1)))
+                  (if (or (fx>= (fx+ p1 2) n)
+                          (not (equal (sub line p1 (fx+ p1 2)) " +")))
+                    nil
+                    (let ((s2 (scan-uint-loop line (fx+ p1 2) n 0 0)))
+                      (if (not (intscan-ok s2))
+                        nil
+                        (let ((c2 (scan-opt-count line (intscan-next-idx s2) n)))
+                          (if (not (intscan-ok c2))
+                            nil
+                            (let ((p2 (intscan-next-idx c2)))
+                              (if (and (fx<= (fx+ p2 3) n)
+                                       (equal (sub line p2 (fx+ p2 3)) " @@"))
+                                (list (make-diffhunk idx (intscan-value s1) (intscan-value c1)
+                                                     (intscan-value s2) (intscan-value c2)
+                                                     line nil))
+                                nil)))))))))))))))
+
+  ;; Return an empty failed HunkParseResult with reason err.
+  (def- parse-fail ((err str)) -> HunkParseResult
+    (make-hunkparseresult nil err (make-diffheader "" "" nil err) nil))
+
+  ;; Return true when hunk body line counts match header old-count and new-count.
+  (def- hunk-counts-match-p ((h DiffHunk) (old-seen i64) (new-seen i64)) -> bool
+    (and (fx= old-seen (diffhunk-old-count h))
+         (fx= new-seen (diffhunk-new-count h))))
+
+  ;; Attach reversed body lines onto hunk h.
+  (def- finalize-hunk ((h DiffHunk) (rev-lines (list str))) -> DiffHunk
+    (make-diffhunk (diffhunk-index h)
+                   (diffhunk-old-start h) (diffhunk-old-count h)
+                   (diffhunk-new-start h) (diffhunk-new-count h)
+                   (diffhunk-header h) (reverse rev-lines)))
+
+  ;; Parse hunk bodies starting from the first "@@ " line.
+  (def- parse-hunks-loop ((lines (list str)) (hdr DiffHeader)
+                          (cur (list DiffHunk)) (body (list str))
+                          (old-seen i64) (new-seen i64)
+                          (done (list DiffHunk))) -> HunkParseResult
+    (if (null lines)
+      (if (null cur)
+        (if (null done)
+          (parse-fail "missing hunk header")
+          (make-hunkparseresult t "" hdr (reverse done)))
+        (let ((h (car cur)))
+          (if (hunk-counts-match-p h old-seen new-seen)
+            (make-hunkparseresult t "" hdr (reverse (cons (finalize-hunk h body) done)))
+            (parse-fail "hunk line count mismatch"))))
+      (let ((line (car lines))
+            (rest (cdr lines)))
+        (cond
+          ((starts-with-p line "@@ ")
+           (if (and (not (null cur)) (not (hunk-counts-match-p (car cur) old-seen new-seen)))
+             (parse-fail "hunk line count mismatch")
+             (let* ((next-done (if (null cur) done (cons (finalize-hunk (car cur) body) done)))
+                    (parsed (parse-hunk-hdr line (len next-done))))
+               (if (null parsed)
+                 (parse-fail "malformed hunk header")
+                 (parse-hunks-loop rest hdr parsed nil 0 0 next-done)))))
+          ((null cur) (parse-fail "unexpected line before hunk header"))
+          ((starts-with-p line "\\")
+           (parse-hunks-loop rest hdr cur body old-seen new-seen done))
+          ((starts-with-p line " ")
+           (parse-hunks-loop rest hdr cur (cons line body)
+                             (fx+ old-seen 1) (fx+ new-seen 1) done))
+          ((starts-with-p line "-")
+           (parse-hunks-loop rest hdr cur (cons line body)
+                             (fx+ old-seen 1) new-seen done))
+          ((starts-with-p line "+")
+           (parse-hunks-loop rest hdr cur (cons line body)
+                             old-seen (fx+ new-seen 1) done))
+          (t (parse-fail "malformed hunk line"))))))
+
+  ;; Skip optional git preamble lines until "--- " is reached.
+  (def- parse-preamble ((lines (list str))) -> HunkParseResult
+    (if (null lines)
+      (parse-fail "missing diff header")
+      (let ((line (car lines))
+            (rest (cdr lines)))
+        (cond
+          ((starts-with-p line "--- ")
+           (if (null rest)
+             (parse-fail "missing +++ header")
+             (let ((old-p (parse-header-path line "--- " "a/"))
+                   (new-p (parse-header-path (car rest) "+++ " "b/")))
+               (cond
+                 ((not (starts-with-p (car rest) "+++ "))
+                  (parse-fail "missing +++ header"))
+                 ((not (validate-diff-path old-p))
+                  (parse-fail "invalid old path"))
+                 ((not (validate-diff-path new-p))
+                  (parse-fail "invalid new path"))
+                 (t
+                  (parse-hunks-loop (cdr rest) (make-diffheader old-p new-p t "")
+                                    nil nil 0 0 nil))))))
+          ((or (starts-with-p line "diff --git ")
+               (starts-with-p line "index ")
+               (fx= (len line) 0))
+           (parse-preamble rest))
+          (t (parse-fail "missing diff header"))))))
+
+  ;; Parse a unified diff into a validated DiffHeader and list of DiffHunk records.
+  (def list-hunks ((diff-text str)) -> HunkParseResult
+    (if (fx= (len diff-text) 0)
+      (parse-fail "empty diff")
+      (parse-preamble (split-lines diff-text))))
+
+  ;; Return number of hunks in diff-text, or -1 if diff-text is malformed.
+  (def count-hunks ((diff-text str)) -> i64
+    (let ((res (list-hunks diff-text)))
+      (if (hunkparseresult-ok res)
+        (len (hunkparseresult-hunks res))
+        -1)))
+
+  ;; Return true if integer x appears in xs.
+  (def- member-i64-p ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (member-i64-p x (cdr xs)))))
+
+  ;; Verify every requested hunk index is within [0, total - 1].
+  (def- indices-valid-p ((selected (list i64)) (total i64)) -> bool
+    (cond
+      ((null selected) t)
+      ((or (fx< (car selected) 0) (fx>= (car selected) total)) nil)
+      (t (indices-valid-p (cdr selected) total))))
+
+  ;; Copy count lines from src onto reversed accumulator out; returns ok=false on short input.
+  (def- copy-n-lines ((src (list str)) (count i64) (out (list str))) -> HunkApplyResult
+    (cond
+      ((fx<= count 0) (make-hunkapplyresult t "" out 0))
+      ((null src) (make-hunkapplyresult nil "hunk past end of file" nil 0))
+      (t (copy-n-lines (cdr src) (fx- count 1) (cons (car src) out)))))
+
+  ;; Drop count lines from src.
+  (def- drop-n-lines ((src (list str)) (count i64)) -> (list str)
+    (if (or (fx<= count 0) (null src))
+      src
+      (drop-n-lines (cdr src) (fx- count 1))))
+
+  ;; Append remaining lines from src onto reversed accumulator out, then reverse.
+  (def- finish-apply ((src (list str)) (out (list str)) (applied i64)) -> HunkApplyResult
+    (if (null src)
+      (make-hunkapplyresult t "" (reverse out) applied)
+      (finish-apply (cdr src) (cons (car src) out) applied)))
+
+  ;; Apply one hunk's body lines against src starting at the hunk start position.
+  (def- apply-hunk-body ((hlines (list str)) (src (list str)) (out (list str))) -> HunkApplyResult
+    (if (null hlines)
+      (make-hunkapplyresult t "" out 1)
+      (let* ((hl (car hlines))
+             (payload (sub hl 1 (len hl))))
+        (cond
+          ((starts-with-p hl "+")
+           (apply-hunk-body (cdr hlines) src (cons payload out)))
+          ((starts-with-p hl " ")
+           (if (or (null src) (not (equal (car src) payload)))
+             (make-hunkapplyresult nil "context mismatch" nil 0)
+             (apply-hunk-body (cdr hlines) (cdr src) (cons payload out))))
+          ((starts-with-p hl "-")
+           (if (or (null src) (not (equal (car src) payload)))
+             (make-hunkapplyresult nil "removal line mismatch" nil 0)
+             (apply-hunk-body (cdr hlines) (cdr src) out)))
+          (t (apply-hunk-body (cdr hlines) src out))))))
+
+  ;; Apply selected hunks in ascending hunk order while maintaining orig-pos cursor.
+  (def- apply-hunks-loop ((hunks (list DiffHunk)) (selected (list i64))
+                          (src (list str)) (orig-pos i64)
+                          (out (list str)) (applied i64)) -> HunkApplyResult
+    (if (null hunks)
+      (finish-apply src out applied)
+      (let ((h (car hunks)))
+        (if (not (member-i64-p (diffhunk-index h) selected))
+          (apply-hunks-loop (cdr hunks) selected src orig-pos out applied)
+          (let* ((raw-start (diffhunk-old-start h))
+                 (target-pos (if (fx= raw-start 0) 0 (fx- raw-start 1))))
+            (if (fx< target-pos orig-pos)
+              (make-hunkapplyresult nil "overlapping hunk range" nil 0)
+              (let* ((skip (fx- target-pos orig-pos))
+                     (copied (copy-n-lines src skip out)))
+                (if (not (hunkapplyresult-ok copied))
+                  copied
+                  (let* ((src-at (drop-n-lines src skip))
+                         (body-res (apply-hunk-body (diffhunk-lines h)
+                                                    src-at
+                                                    (hunkapplyresult-lines copied))))
+                    (if (not (hunkapplyresult-ok body-res))
+                      body-res
+                      (let ((consumed (diffhunk-old-count h)))
+                        (apply-hunks-loop (cdr hunks) selected
+                                          (drop-n-lines src-at consumed)
+                                          (fx+ target-pos consumed)
+                                          (hunkapplyresult-lines body-res)
+                                          (fx+ applied 1)))))))))))))
+
+  ;; Apply the selected hunk indices from diff-text onto original-lines.
+  ;; Fails closed on malformed diff, out-of-range hunk IDs, overlap, or line mismatch.
+  (def apply-selected-hunks ((original-lines (list str)) (diff-text str)
+                             (selected-indices (list i64))) -> HunkApplyResult
+    (let ((parsed (list-hunks diff-text)))
+      (if (not (hunkparseresult-ok parsed))
+        (make-hunkapplyresult nil (hunkparseresult-error parsed) nil 0)
+        (let ((hunks (hunkparseresult-hunks parsed)))
+          (if (not (indices-valid-p selected-indices (len hunks)))
+            (make-hunkapplyresult nil "hunk index out of range" nil 0)
+            (apply-hunks-loop hunks selected-indices original-lines 0 nil 0)))))))

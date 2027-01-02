@@ -48,6 +48,8 @@ PLUGINS = [
     "egress_manifest",
     "vitals_advisor",
     "agentic_dx",
+    "hunk_diff",
+    "checkpoint_store",
 ]
 
 AGUL_MODS = [
@@ -237,6 +239,10 @@ def check_runtime_and_budgets() -> None:
     if rc6 != 0:
         fail(f"swift AlienHarnessADE --smoke-dx failed (rc={rc6})")
 
+    rc7, ms7, rss7 = measure_rss([str(swift_bin), "--smoke-hunk-checkpoint", "--harness", str(HARNESS_BIN), "--workspace", str(ROOT)])
+    if rc7 != 0:
+        fail(f"swift AlienHarnessADE --smoke-hunk-checkpoint failed (rc={rc7})")
+
     print(
         f"[PASS] runtime & RPC parity:\n"
         f"  alien-harness-desktop binary: {cli.stat().st_size:,} B\n"
@@ -248,7 +254,8 @@ def check_runtime_and_budgets() -> None:
         f"  AlienHarnessADE --smoke-rpc:  {ms3:.1f} ms | peak RSS {rss3:.2f} MiB\n"
         f"  AlienHarnessADE --smoke-imp:  {ms4:.1f} ms | peak RSS {rss4:.2f} MiB\n"
         f"  AlienHarnessADE --smoke-pro:  {ms5:.1f} ms | peak RSS {rss5:.2f} MiB\n"
-        f"  AlienHarnessADE --smoke-dx:   {ms6:.1f} ms | peak RSS {rss6:.2f} MiB"
+        f"  AlienHarnessADE --smoke-dx:   {ms6:.1f} ms | peak RSS {rss6:.2f} MiB\n"
+        f"  AlienHarnessADE --smoke-h-c:  {ms7:.1f} ms | peak RSS {rss7:.2f} MiB"
     )
 
 

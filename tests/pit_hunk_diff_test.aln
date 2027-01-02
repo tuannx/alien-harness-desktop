@@ -1,0 +1,223 @@
+;;; tests/pit_hunk_diff_test.aln -- Mutation-hardened tests for hunk_diff.aln.
+
+(import hunk_diff :as hd)
+
+;; Assert condition ok, printing msg on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two integers match.
+(def- assert-int ((got i64) (want i64) (msg str)) -> bool !io
+  (assert-true (fx= got want) (cat msg ": got=" (str got) " want=" (str want))))
+
+;; Assert two strings match.
+(def- assert-str ((got str) (want str) (msg str)) -> bool !io
+  (assert-true (equal got want) (cat msg ": got=" got " want=" want)))
+
+;; Assert two string lists match element-for-element.
+(def- assert-lines ((got (list str)) (want (list str)) (msg str)) -> bool !io
+  (cond
+    ((and (null got) (null want)) t)
+    ((or (null got) (null want)) (assert-true nil (cat msg ": length mismatch")))
+    ((not (equal (car got) (car want)))
+     (assert-true nil (cat msg ": got=" (car got) " want=" (car want))))
+    (t (assert-lines (cdr got) (cdr want) msg))))
+
+;; Canonical two-hunk unified diff fixture.
+(def- sample-two-hunk-diff () -> str
+  (cat "diff --git a/src/app.txt b/src/app.txt\n"
+       "index 1111111..2222222 100644\n"
+       "--- a/src/app.txt\n"
+       "+++ b/src/app.txt\n"
+       "@@ -1,3 +1,3 @@ header\n"
+       " line1\n"
+       "-line2\n"
+       "+line2-new\n"
+       " line3\n"
+       "@@ -5,3 +5,4 @@ tail\n"
+       " line5\n"
+       " line6\n"
+       "+line6b\n"
+       " line7\n"))
+
+;; Canonical original file lines matching sample-two-hunk-diff.
+(def- sample-orig-lines () -> (list str)
+  (list "line1" "line2" "line3" "line4" "line5" "line6" "line7"))
+
+;; Build a 1-byte string from ASCII byte code b.
+(def- byte-str ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) b)))
+
+;; Test strict path validation rules.
+(def- test-path-validation () -> bool !io
+  (and (assert-true (hd/validate-diff-path "src/main.aln") "valid rel path")
+       (assert-true (hd/validate-diff-path "my dir/file.txt") "space allowed (byte 32)")
+       (assert-true (hd/validate-diff-path "a.txt") "valid single file")
+       (assert-true (hd/validate-diff-path "dir/sub..name/f.txt") "dots inside name ok")
+       (assert-true (not (hd/validate-diff-path "")) "empty rejected")
+       (assert-true (not (hd/validate-diff-path "/etc/passwd")) "leading slash rejected")
+       (assert-true (not (hd/validate-diff-path "..")) "dotdot rejected")
+       (assert-true (not (hd/validate-diff-path "../")) "exact dotdot slash rejected")
+       (assert-true (not (hd/validate-diff-path "../secret")) "leading traversal rejected")
+       (assert-true (not (hd/validate-diff-path "/..")) "exact slash dotdot rejected")
+       (assert-true (not (hd/validate-diff-path "a/..")) "trailing traversal rejected")
+       (assert-true (not (hd/validate-diff-path "a/../b")) "mid traversal rejected")
+       (assert-true (not (hd/validate-diff-path "a\\b")) "backslash rejected")
+       (assert-true (not (hd/validate-diff-path (cat "a" (byte-str 0) "b"))) "null rejected")
+       (assert-true (not (hd/validate-diff-path "a\nb")) "lf control rejected")
+       (assert-true (not (hd/validate-diff-path (cat "a" (byte-str 127)))) "del rejected")
+       (assert-str (hd/strip-diff-prefix "a/src/x.aln" "a/") "src/x.aln" "strip a/")
+       (assert-str (hd/strip-diff-prefix "b/src/x.aln" "b/") "src/x.aln" "strip b/")
+       (assert-str (hd/strip-diff-prefix "src/x.aln" "a/") "src/x.aln" "no prefix unchanged")))
+
+;; Test valid unified diff parsing, CRLF tolerance, single-line counts, and count-hunks.
+(def- test-parse-valid () -> bool !io
+  (let* ((res (hd/list-hunks (sample-two-hunk-diff)))
+         (hdr (hd/hunkparseresult-header res))
+         (hs (hd/hunkparseresult-hunks res))
+         (h0 (car hs))
+         (h1 (car (cdr hs)))
+         (single (cat "\n--- a/one.txt\r\n+++ b/one.txt\r\n@@ -19 +19 @@\r\n-a\r\n+b\r\n\\ No newline"))
+         (sr (hd/list-hunks single))
+         (sh0 (car (hd/hunkparseresult-hunks sr)))
+         (no-eof-lf (hd/list-hunks "--- a/n.txt\n+++ b/n.txt\n@@ -1,1 +1,1 @@\n-x\n+y")))
+    (and (assert-true (hd/hunkparseresult-ok res) "two-hunk ok")
+         (assert-true (hd/diffheader-valid hdr) "header valid")
+         (assert-str (hd/diffheader-old-path hdr) "src/app.txt" "old path")
+         (assert-str (hd/diffheader-new-path hdr) "src/app.txt" "new path")
+         (assert-str (hd/diffheader-error hdr) "" "no header err")
+         (assert-int (hd/count-hunks (sample-two-hunk-diff)) 2 "count 2")
+         (assert-int (hd/diffhunk-index h0) 0 "h0 idx")
+         (assert-int (hd/diffhunk-old-start h0) 1 "h0 old-start")
+         (assert-int (hd/diffhunk-old-count h0) 3 "h0 old-count")
+         (assert-int (hd/diffhunk-new-start h0) 1 "h0 new-start")
+         (assert-int (hd/diffhunk-new-count h0) 3 "h0 new-count")
+         (assert-int (len (hd/diffhunk-lines h0)) 4 "h0 4 lines")
+         (assert-str (hd/diffhunk-header h0) "@@ -1,3 +1,3 @@ header" "h0 hdr text")
+         (assert-int (hd/diffhunk-index h1) 1 "h1 idx")
+         (assert-int (hd/diffhunk-old-start h1) 5 "h1 old-start")
+         (assert-int (hd/diffhunk-new-count h1) 4 "h1 new-count")
+         (assert-true (hd/hunkparseresult-ok sr) "single CRLF ok")
+         (assert-int (hd/diffhunk-old-start sh0) 19 "multi-digit with 9 parsed")
+         (assert-int (hd/diffhunk-new-start sh0) 19 "multi-digit new start 19")
+         (assert-int (hd/count-hunks single) 1 "single count 1")
+         (assert-true (hd/hunkparseresult-ok no-eof-lf) "no trailing LF ok"))))
+
+;; Test fail-closed parser rejections on malformed headers, paths, and counts.
+(def- test-parse-failures () -> bool !io
+  (let* ((f-empty (hd/list-hunks ""))
+         (f-nohdr (hd/list-hunks "hello world\n"))
+         (f-only-old (hd/list-hunks "--- a/x.txt\n"))
+         (f-no-plus (hd/list-hunks "--- a/x.txt\nfoo\n"))
+         (f-bad-old (hd/list-hunks "--- a/../x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n"))
+         (f-bad-new (hd/list-hunks "--- a/x.txt\n+++ b//etc/passwd\n@@ -1,1 +1,1 @@\n-a\n+b\n"))
+         (f-abs-new (hd/list-hunks "--- a/x.txt\n+++ /etc/passwd\n@@ -1,1 +1,1 @@\n-a\n+b\n"))
+         (f-no-hunk (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n"))
+         (f-pre-line (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n+stray\n"))
+         (f-bad-h1 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ 1,1 +1,1 @@\n-a\n+b\n"))
+         (f-bad-h2 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -x,1 +1,1 @@\n-a\n+b\n"))
+         (f-bad-h3 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,x +1,1 @@\n-a\n+b\n"))
+         (f-bad-h4 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 -1,1 @@\n-a\n+b\n"))
+         (f-bad-h5 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +x,1 @@\n-a\n+b\n"))
+         (f-bad-h6 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,x @@\n-a\n+b\n"))
+         (f-bad-h7 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 XX\n-a\n+b\n"))
+         (f-bad-h8 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1\n"))
+         (f-bad-h9 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +\n"))
+         (f-bad-h10 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1\n"))
+         (f-bad-h11 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -12\n"))
+         (f-bad-cnt1 (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,2 +1,1 @@\n-a\n+b\n"))
+         (f-bad-cnt2 (hd/list-hunks
+                       (cat "--- a/x.txt\n+++ b/x.txt\n"
+                            "@@ -1,2 +1,1 @@\n-a\n+b\n"
+                            "@@ -3,1 +3,1 @@\n-c\n+d\n")))
+         (f-bad-line (hd/list-hunks "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 @@\n?bad\n")))
+    (and (assert-true (not (hd/hunkparseresult-ok f-empty)) "empty fails")
+         (assert-int (hd/count-hunks "") -1 "count -1 on empty")
+         (assert-str (hd/hunkparseresult-error f-empty) "empty diff" "empty msg")
+         (assert-true (not (hd/hunkparseresult-ok f-nohdr)) "nohdr fails")
+         (assert-str (hd/hunkparseresult-error f-nohdr) "missing diff header" "nohdr msg")
+         (assert-true (not (hd/hunkparseresult-ok f-only-old)) "only --- fails")
+         (assert-true (not (hd/hunkparseresult-ok f-no-plus)) "no +++ fails")
+         (assert-str (hd/hunkparseresult-error f-no-plus) "missing +++ header" "no +++ msg")
+         (assert-str (hd/hunkparseresult-error f-bad-old) "invalid old path" "bad old")
+         (assert-str (hd/hunkparseresult-error f-bad-new) "invalid new path" "bad new")
+         (assert-str (hd/hunkparseresult-error f-abs-new) "invalid new path" "abs new")
+         (assert-str (hd/hunkparseresult-error f-no-hunk) "missing hunk header" "no hunk")
+         (assert-str (hd/hunkparseresult-error f-pre-line) "unexpected line before hunk header" "pre")
+         (assert-str (hd/hunkparseresult-error f-bad-h1) "malformed hunk header" "h1")
+         (assert-str (hd/hunkparseresult-error f-bad-h2) "malformed hunk header" "h2")
+         (assert-str (hd/hunkparseresult-error f-bad-h3) "malformed hunk header" "h3")
+         (assert-str (hd/hunkparseresult-error f-bad-h4) "malformed hunk header" "h4")
+         (assert-str (hd/hunkparseresult-error f-bad-h5) "malformed hunk header" "h5")
+         (assert-str (hd/hunkparseresult-error f-bad-h6) "malformed hunk header" "h6")
+         (assert-str (hd/hunkparseresult-error f-bad-h7) "malformed hunk header" "h7")
+         (assert-str (hd/hunkparseresult-error f-bad-h8) "malformed hunk header" "h8")
+         (assert-str (hd/hunkparseresult-error f-bad-h9) "malformed hunk header" "h9")
+         (assert-str (hd/hunkparseresult-error f-bad-h10) "malformed hunk header" "h10")
+         (assert-str (hd/hunkparseresult-error f-bad-h11) "malformed hunk header" "h11")
+         (assert-str (hd/hunkparseresult-error f-bad-cnt1) "hunk line count mismatch" "cnt1")
+         (assert-str (hd/hunkparseresult-error f-bad-cnt2) "hunk line count mismatch" "cnt2")
+         (assert-str (hd/hunkparseresult-error f-bad-line) "malformed hunk line" "bad line"))))
+
+;; Test selective hunk application (accept subset, all, none, empty-file insert).
+(def- test-apply-selective () -> bool !io
+  (let* ((d (sample-two-hunk-diff))
+         (orig (sample-orig-lines))
+         (r-none (hd/apply-selected-hunks orig d nil))
+         (r-h0 (hd/apply-selected-hunks orig d (list 0)))
+         (r-h1 (hd/apply-selected-hunks orig d (list 1)))
+         (r-both (hd/apply-selected-hunks orig d (list 1 0)))
+         (ins-diff "--- a/new.txt\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n")
+         (r-ins (hd/apply-selected-hunks nil ins-diff (list 0))))
+    (and (assert-true (hd/hunkapplyresult-ok r-none) "none ok")
+         (assert-int (hd/hunkapplyresult-applied-count r-none) 0 "none count 0")
+         (assert-lines (hd/hunkapplyresult-lines r-none) orig "none unchanged")
+         (assert-true (hd/hunkapplyresult-ok r-h0) "h0 ok")
+         (assert-int (hd/hunkapplyresult-applied-count r-h0) 1 "h0 count 1")
+         (assert-lines (hd/hunkapplyresult-lines r-h0)
+                       (list "line1" "line2-new" "line3" "line4" "line5" "line6" "line7")
+                       "h0 applied")
+         (assert-true (hd/hunkapplyresult-ok r-h1) "h1 ok")
+         (assert-int (hd/hunkapplyresult-applied-count r-h1) 1 "h1 count 1")
+         (assert-lines (hd/hunkapplyresult-lines r-h1)
+                       (list "line1" "line2" "line3" "line4" "line5" "line6" "line6b" "line7")
+                       "h1 applied")
+         (assert-true (hd/hunkapplyresult-ok r-both) "both ok")
+         (assert-int (hd/hunkapplyresult-applied-count r-both) 2 "both count 2")
+         (assert-lines (hd/hunkapplyresult-lines r-both)
+                       (list "line1" "line2-new" "line3" "line4" "line5" "line6" "line6b" "line7")
+                       "both applied")
+         (assert-true (hd/hunkapplyresult-ok r-ins) "insert ok")
+         (assert-int (hd/hunkapplyresult-applied-count r-ins) 1 "insert count 1")
+         (assert-lines (hd/hunkapplyresult-lines r-ins) (list "alpha" "beta") "insert lines"))))
+
+;; Test fail-closed application rejections (parse fail, range, overlap, mismatch).
+(def- test-apply-failures () -> bool !io
+  (let* ((d (sample-two-hunk-diff))
+         (orig (sample-orig-lines))
+         (r-parse (hd/apply-selected-hunks orig "" (list 0)))
+         (r-neg (hd/apply-selected-hunks orig d (list -1)))
+         (r-hi (hd/apply-selected-hunks orig d (list 2)))
+         (r-short (hd/apply-selected-hunks (list "line1" "line2" "line3") d (list 1)))
+         (bad-ctx (list "WRONG" "line2" "line3" "line4" "line5" "line6" "line7"))
+         (r-ctx (hd/apply-selected-hunks bad-ctx d (list 0)))
+         (bad-rem (list "line1" "WRONG" "line3" "line4" "line5" "line6" "line7"))
+         (r-rem (hd/apply-selected-hunks bad-rem d (list 0)))
+         (ov-diff (cat "--- a/x.txt\n+++ b/x.txt\n"
+                       "@@ -1,2 +1,2 @@\n line1\n-line2\n+LINE2\n"
+                       "@@ -2,2 +2,2 @@\n line2\n-line3\n+LINE3\n"))
+         (r-ov (hd/apply-selected-hunks (list "line1" "line2" "line3") ov-diff (list 0 1))))
+    (and (assert-str (hd/hunkapplyresult-error r-parse) "empty diff" "parse err")
+         (assert-str (hd/hunkapplyresult-error r-neg) "hunk index out of range" "neg idx")
+         (assert-str (hd/hunkapplyresult-error r-hi) "hunk index out of range" "hi idx")
+         (assert-str (hd/hunkapplyresult-error r-short) "hunk past end of file" "short")
+         (assert-str (hd/hunkapplyresult-error r-ctx) "context mismatch" "ctx")
+         (assert-str (hd/hunkapplyresult-error r-rem) "removal line mismatch" "rem")
+         (assert-str (hd/hunkapplyresult-error r-ov) "overlapping hunk range" "overlap"))))
+
+;; Run all hunk_diff test suites.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-path-validation) (test-parse-valid) (test-parse-failures)
+           (test-apply-selective) (test-apply-failures))
+    (progn (print "[PASS] hunk_diff") 0)
+    1))

@@ -1,0 +1,173 @@
+;;; tests/pit_checkpoint_store_test.aln -- Mutation-hardened tests for checkpoint_store.aln.
+
+(import checkpoint_store :as cs)
+
+;; Assert condition ok, printing msg on failure.
+(def- assert-true ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Assert two integers match.
+(def- assert-int ((got i64) (want i64) (msg str)) -> bool !io
+  (assert-true (fx= got want) (cat msg ": got=" (str got) " want=" (str want))))
+
+;; Assert two strings match.
+(def- assert-str ((got str) (want str) (msg str)) -> bool !io
+  (assert-true (equal got want) (cat msg ": got=" got " want=" want)))
+
+;; Assert two string lists match element-for-element.
+(def- assert-ids ((got (list str)) (want (list str)) (msg str)) -> bool !io
+  (cond
+    ((and (null got) (null want)) t)
+    ((or (null got) (null want)) (assert-true nil (cat msg ": length mismatch")))
+    ((not (equal (car got) (car want)))
+     (assert-true nil (cat msg ": got=" (car got) " want=" (car want))))
+    (t (assert-ids (cdr got) (cdr want) msg))))
+
+;; Canonical 3-node linear shadow checkpoint DAG.
+(def- sample-store () -> (list cs/Checkpoint)
+  (list
+    (cs/make-checkpoint "cp-1" "" 1 100 "initial" 2 400)
+    (cs/make-checkpoint "cp-2" "cp-1" 2 200 "edit-a" 3 600)
+    (cs/make-checkpoint "cp-3" "cp-2" 3 300 "edit-b" 5 800)))
+
+;; Test checkpoint ID validation, lookup, total-bytes, and DAG integrity.
+(def- test-ids-and-dag () -> bool !io
+  (let* ((st (sample-store))
+         (found (cs/find-checkpoint st "cp-2"))
+         (miss (cs/find-checkpoint st "cp-9"))
+         (self-cyc (list (cs/make-checkpoint "a" "a" 1 10 "self" 1 10)))
+         (two-cyc (list (cs/make-checkpoint "a" "b" 1 10 "cyc1" 1 10)
+                        (cs/make-checkpoint "b" "a" 2 20 "cyc2" 1 10)))
+         (orphan (list (cs/make-checkpoint "a" "missing" 1 10 "orph" 1 10)
+                       (cs/make-checkpoint "b" "a" 2 20 "child" 1 10)))
+         (dup (list (cs/make-checkpoint "a" "" 1 10 "d1" 1 10)
+                    (cs/make-checkpoint "a" "" 2 20 "d2" 1 10)))
+         (neg (list (cs/make-checkpoint "a" "" -1 10 "neg" 1 10)))
+         (id64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (zero-cp (list (cs/make-checkpoint "z0" "" 0 0 "zero" 0 0))))
+    (and (assert-true (cs/valid-checkpoint-id-p "cp-1") "valid id")
+         (assert-true (cs/valid-checkpoint-id-p id64) "64-byte id valid")
+         (assert-true (not (cs/valid-checkpoint-id-p (cat id64 "x"))) "65-byte id rejected")
+         (assert-true (not (cs/valid-checkpoint-id-p "")) "empty id rejected")
+         (assert-true (not (cs/valid-checkpoint-id-p "..")) "exact dotdot rejected")
+         (assert-true (not (cs/valid-checkpoint-id-p "cp/1")) "slash rejected")
+         (assert-true (not (cs/valid-checkpoint-id-p "cp\\1")) "backslash rejected")
+         (assert-true (not (cs/valid-checkpoint-id-p "cp 1")) "space rejected")
+         (assert-true (not (cs/valid-checkpoint-id-p "cp..1")) "dotdot rejected")
+         (assert-true (not (null found)) "cp-2 found")
+         (assert-str (cs/checkpoint-label (car found)) "edit-a" "cp-2 label")
+         (assert-true (null miss) "cp-9 missing")
+         (assert-int (cs/total-bytes st) 1800 "total bytes 1800")
+         (assert-true (cs/dag-valid-p st) "sample dag valid")
+         (assert-true (cs/dag-valid-p zero-cp) "zero metadata valid")
+         (assert-true (cs/dag-valid-p nil) "empty dag valid")
+         (assert-true (not (cs/dag-valid-p self-cyc)) "self cycle rejected")
+         (assert-true (not (cs/dag-valid-p two-cyc)) "2-cycle rejected")
+         (assert-true (not (cs/dag-valid-p orphan)) "orphan rejected")
+         (assert-true (not (cs/dag-valid-p dup)) "dup rejected")
+         (assert-true (not (cs/dag-valid-p neg)) "neg seq rejected"))))
+
+;; Test every can-add-p admission and rejection branch.
+(def- test-can-add () -> bool !io
+  (let* ((st (sample-store))
+         (good (cs/make-checkpoint "cp-4" "cp-3" 4 400 "edit-c" 6 200))
+         (bad-id (cs/make-checkpoint "../x" "cp-3" 4 400 "bad" 1 10))
+         (bad-meta (cs/make-checkpoint "cp-4" "cp-3" 4 400 "bad" -1 10))
+         (dup (cs/make-checkpoint "cp-2" "cp-1" 4 400 "dup" 1 10))
+         (orphan (cs/make-checkpoint "cp-4" "cp-x" 4 400 "orph" 1 10))
+         (huge (cs/make-checkpoint "cp-4" "cp-3" 4 400 "huge" 1 5000)))
+    (and (assert-true (cs/checkpointverdict-ok (cs/can-add-p st good 5 2500)) "good ok")
+         (assert-true (cs/checkpointverdict-ok (cs/can-add-p st good 4 2000)) "exact caps ok")
+         (assert-true (cs/checkpointverdict-ok (cs/can-add-p nil
+                                                            (cs/make-checkpoint "r" "" 0 0 "root" 0 0)
+                                                            1 1)) "root ok")
+         (assert-true (cs/checkpointverdict-ok (cs/can-add-p nil
+                                                            (cs/make-checkpoint "r" "" 0 0 "root" 0 50)
+                                                            1 50)) "exact single byte cap ok")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st good 5 2500)) "ckpt-ok" "ok rule")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st good 0 2500))
+                     "ckpt-invalid-limits" "zero count cap")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st good 5 0))
+                     "ckpt-invalid-limits" "zero byte cap")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st bad-id 5 2500))
+                     "ckpt-invalid-id" "bad id")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st bad-meta 5 2500))
+                     "ckpt-invalid-meta" "neg files")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st dup 5 2500))
+                     "ckpt-duplicate-id" "dup")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st orphan 5 2500))
+                     "ckpt-orphan-parent" "orphan")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st huge 5 2500))
+                     "ckpt-exceeds-cap" "single exceeds cap")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st good 3 2500))
+                     "ckpt-count-cap" "count cap")
+         (assert-str (cs/checkpointverdict-rule (cs/can-add-p st good 5 1900))
+                     "ckpt-bytes-cap" "bytes cap"))))
+
+;; Test deterministic newest-first pruning under count and byte budgets.
+(def- test-prune-plan () -> bool !io
+  (let* ((st (sample-store))
+         (p-cnt (cs/prune-plan st 2 10000))
+         (p-byt (cs/prune-plan st 10 1500))
+         (p-neg (cs/prune-plan st -1 1000))
+         (tie (list (cs/make-checkpoint "t-old" "" 1 100 "old" 1 100)
+                    (cs/make-checkpoint "t-new" "" 1 200 "new" 1 100)
+                    (cs/make-checkpoint "t-eq" "" 1 200 "eq" 1 100)))
+         (p-tie (cs/prune-plan tie 1 1000))
+         (p-zero (cs/prune-plan (list (cs/make-checkpoint "z" "" 0 0 "z" 0 0)) 1 0))
+         (p-zero-cnt (cs/prune-plan st 0 1000))
+         (p-exact-b (cs/prune-plan st 10 1400)))
+    (and (assert-true (cs/pruneplan-ok p-cnt) "cnt prune ok")
+         (assert-ids (cs/pruneplan-keep-ids p-cnt) (list "cp-3" "cp-2") "keep newest 2")
+         (assert-ids (cs/pruneplan-drop-ids p-cnt) (list "cp-1") "drop cp-1")
+         (assert-int (cs/pruneplan-kept-bytes p-cnt) 1400 "kept 1400")
+         (assert-int (cs/pruneplan-dropped-bytes p-cnt) 400 "dropped 400")
+         (assert-true (cs/pruneplan-ok p-byt) "byte prune ok")
+         (assert-ids (cs/pruneplan-keep-ids p-byt) (list "cp-3" "cp-2") "keep fits 1500")
+         (assert-ids (cs/pruneplan-drop-ids p-byt) (list "cp-1") "byte drop cp-1")
+         (assert-true (cs/pruneplan-ok p-exact-b) "exact byte fit ok")
+         (assert-ids (cs/pruneplan-keep-ids p-exact-b) (list "cp-3" "cp-2") "exact byte fit keeps 2")
+         (assert-true (cs/pruneplan-ok p-zero) "zero bytes cap ok")
+         (assert-ids (cs/pruneplan-keep-ids p-zero) (list "z") "zero-byte cp kept under 0 cap")
+         (assert-true (cs/pruneplan-ok p-zero-cnt) "zero count cap ok")
+         (assert-ids (cs/pruneplan-keep-ids p-zero-cnt) nil "zero count keeps none")
+         (assert-true (not (cs/pruneplan-ok p-neg)) "neg limit fails")
+         (assert-ids (cs/pruneplan-keep-ids p-tie) (list "t-new") "tie uses timestamp")
+         (assert-ids (cs/pruneplan-drop-ids p-tie) (list "t-eq" "t-old") "equal tie keeps first"))))
+
+;; Test rollback-plan and compare-pair success and failure branches.
+(def- test-rollback-and-compare () -> bool !io
+  (let* ((st (sample-store))
+         (cyc (list (cs/make-checkpoint "a" "b" 1 10 "c1" 1 10)
+                    (cs/make-checkpoint "b" "a" 2 20 "c2" 1 10)))
+         (rb-ok (cs/rollback-plan st "cp-2"))
+         (rb-bad (cs/rollback-plan st "bad/id"))
+         (rb-cyc (cs/rollback-plan cyc "a"))
+         (rb-miss (cs/rollback-plan st "cp-99"))
+         (cm-ok (cs/compare-pair st "cp-1" "cp-3"))
+         (cm-bad (cs/compare-pair st "" "cp-3"))
+         (cm-mf (cs/compare-pair st "cp-99" "cp-3"))
+         (cm-mt (cs/compare-pair st "cp-1" "cp-99")))
+    (and (assert-true (cs/rollbackplan-ok rb-ok) "rb ok")
+         (assert-str (cs/rollbackplan-rule rb-ok) "ckpt-rollback-ok" "rb rule")
+         (assert-str (cs/rollbackplan-target-id rb-ok) "cp-2" "rb target")
+         (assert-ids (cs/rollbackplan-restore-path rb-ok) (list "cp-2" "cp-1") "rb path")
+         (assert-ids (cs/rollbackplan-dropped-ids rb-ok) (list "cp-3") "rb dropped")
+         (assert-str (cs/rollbackplan-rule rb-bad) "ckpt-invalid-id" "rb bad id")
+         (assert-str (cs/rollbackplan-rule rb-cyc) "ckpt-corrupt-dag" "rb cyc")
+         (assert-str (cs/rollbackplan-rule rb-miss) "ckpt-missing" "rb miss")
+         (assert-true (cs/compareplan-ok cm-ok) "cmp ok")
+         (assert-str (cs/compareplan-rule cm-ok) "ckpt-compare-ok" "cmp rule")
+         (assert-int (cs/compareplan-seq-delta cm-ok) 2 "seq delta 2")
+         (assert-int (cs/compareplan-files-delta cm-ok) 3 "files delta 3")
+         (assert-int (cs/compareplan-bytes-delta cm-ok) 400 "bytes delta 400")
+         (assert-str (cs/compareplan-rule cm-bad) "ckpt-invalid-id" "cmp bad id")
+         (assert-str (cs/compareplan-rule cm-mf) "ckpt-missing-from" "cmp miss from")
+         (assert-str (cs/compareplan-rule cm-mt) "ckpt-missing-to" "cmp miss to"))))
+
+;; Run all checkpoint_store test suites.
+(def xa-cli-main () -> i64 !io
+  (if (and (test-ids-and-dag) (test-can-add) (test-prune-plan)
+           (test-rollback-and-compare))
+    (progn (print "[PASS] checkpoint_store") 0)
+    1))

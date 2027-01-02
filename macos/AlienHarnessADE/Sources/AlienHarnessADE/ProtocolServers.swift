@@ -75,6 +75,7 @@ public final class DualProtocolRouter: @unchecked Sendable {
   }
   private let lock = NSLock()
   private var acpSessions: [String: (cwd: String, mode: String, model: String, cancelled: Bool)] = [:]
+  private var shadowCheckpoints: [AgulCheckpointRecord] = []
   private let catalogProviders: [CatalogProvider]
   private let defaultProvider: String
   private let defaultModel: String
@@ -872,6 +873,145 @@ public final class DualProtocolRouter: @unchecked Sendable {
     case "ade_egress_audit":
       let audit = agulKernel.egressAudit()
       return (audit.rawJson, !audit.ok)
+    case "ade_hunk_review":
+      let action = ((args["action"] as? String) ?? "list").lowercased()
+      let diff = (args["diff"] as? String) ?? ""
+      guard !diff.isEmpty else {
+        return (remediationJson(code: "invalid_args", detail: "Missing required argument: diff"), true)
+      }
+      switch action {
+      case "list":
+        let res = agulKernel.hunkList(diff: diff)
+        return (jsonString([
+          "ok": res.valid,
+          "valid": res.valid,
+          "error": res.error,
+          "oldPath": res.oldPath,
+          "newPath": res.newPath,
+          "count": res.count,
+          "hunks": res.hunks.map { $0.toDictionary() },
+        ]), !res.valid)
+      case "apply":
+        if let rawLines = args["lines"], !(rawLines is [String]) {
+          return (remediationJson(code: "invalid_args", detail: "lines must be an array of strings"), true)
+        }
+        if let rawSel = args["selected"], !(rawSel is [Int]) {
+          return (remediationJson(code: "invalid_args", detail: "selected must be an array of integers"), true)
+        }
+        let lines = (args["lines"] as? [String]) ?? []
+        let selected = (args["selected"] as? [Int]) ?? []
+        let res = agulKernel.hunkApply(diff: diff, originalLines: lines, selectedIndices: selected)
+        return (jsonString([
+          "ok": res.applied,
+          "applied": res.applied,
+          "error": res.error,
+          "appliedCount": res.appliedCount,
+          "lines": res.lines,
+        ]), !res.applied)
+      default:
+        return (remediationJson(code: "invalid_args", detail: "Unknown action: \(action). Use list|apply"), true)
+      }
+    case "ade_checkpoint":
+      let action = ((args["action"] as? String) ?? "list").lowercased()
+      let maxCount = (args["maxCount"] as? Int) ?? 32
+      let maxBytes = (args["maxBytes"] as? Int) ?? 67_108_864
+      switch action {
+      case "create":
+        lock.lock()
+        let cur = shadowCheckpoints
+        lock.unlock()
+        let nextSeq = (cur.map(\.seq).max() ?? 0) + 1
+        let cid = (args["id"] as? String) ?? "cp-\(nextSeq)"
+        let pid = (args["parentId"] as? String) ?? (cur.last?.id ?? "")
+        let ts = (args["timestamp"] as? Int) ?? Int(Date().timeIntervalSince1970)
+        let label = (args["label"] as? String) ?? "checkpoint-\(nextSeq)"
+        let files = (args["filesCount"] as? Int) ?? 0
+        let est = (args["bytesEstimate"] as? Int) ?? 0
+        let cand = AgulCheckpointRecord(id: cid, parentId: pid, seq: nextSeq, timestamp: ts, label: label, filesCount: files, bytesEstimate: est)
+        let verdict = agulKernel.ckptCanAdd(store: cur, candidate: cand, maxCount: maxCount, maxBytes: maxBytes)
+        if !verdict.allowed {
+          return (jsonString(["ok": false, "rule": verdict.rule, "reason": verdict.reason]), true)
+        }
+        lock.lock()
+        shadowCheckpoints.append(cand)
+        let count = shadowCheckpoints.count
+        let totalBytes = shadowCheckpoints.reduce(0) { $0 + $1.bytesEstimate }
+        lock.unlock()
+        return (jsonString([
+          "ok": true,
+          "rule": verdict.rule,
+          "checkpoint": cand.toDictionary(),
+          "count": count,
+          "totalBytes": totalBytes,
+        ]), false)
+      case "list":
+        lock.lock()
+        let cur = shadowCheckpoints
+        lock.unlock()
+        let totalBytes = cur.reduce(0) { $0 + $1.bytesEstimate }
+        return (jsonString([
+          "ok": true,
+          "count": cur.count,
+          "totalBytes": totalBytes,
+          "checkpoints": cur.map { $0.toDictionary() },
+        ]), false)
+      case "prune":
+        let applyPrune = (args["apply"] as? Bool) ?? false
+        lock.lock()
+        let cur = shadowCheckpoints
+        lock.unlock()
+        let plan = agulKernel.ckptPrune(store: cur, maxCount: maxCount, maxBytes: maxBytes)
+        if applyPrune && plan.valid {
+          let dropSet = Set(plan.dropIds)
+          lock.lock()
+          shadowCheckpoints.removeAll { dropSet.contains($0.id) }
+          lock.unlock()
+        }
+        return (jsonString([
+          "ok": plan.valid,
+          "valid": plan.valid,
+          "keepIds": plan.keepIds,
+          "dropIds": plan.dropIds,
+          "keptBytes": plan.keptBytes,
+          "droppedBytes": plan.droppedBytes,
+          "applied": applyPrune && plan.valid,
+        ]), !plan.valid)
+      case "rollback_plan":
+        let targetId = (args["targetId"] as? String) ?? ""
+        lock.lock()
+        let cur = shadowCheckpoints
+        lock.unlock()
+        let plan = agulKernel.ckptRollback(store: cur, targetId: targetId)
+        return (jsonString([
+          "ok": plan.valid,
+          "valid": plan.valid,
+          "rule": plan.rule,
+          "targetId": plan.targetId,
+          "restorePath": plan.restorePath,
+          "droppedIds": plan.droppedIds,
+          "reason": plan.reason,
+        ]), !plan.valid)
+      case "compare":
+        let fromId = (args["fromId"] as? String) ?? ""
+        let toId = (args["toId"] as? String) ?? ""
+        lock.lock()
+        let cur = shadowCheckpoints
+        lock.unlock()
+        let plan = agulKernel.ckptCompare(store: cur, fromId: fromId, toId: toId)
+        return (jsonString([
+          "ok": plan.valid,
+          "valid": plan.valid,
+          "rule": plan.rule,
+          "fromId": plan.fromId,
+          "toId": plan.toId,
+          "seqDelta": plan.seqDelta,
+          "filesDelta": plan.filesDelta,
+          "bytesDelta": plan.bytesDelta,
+          "reason": plan.reason,
+        ]), !plan.valid)
+      default:
+        return (remediationJson(code: "invalid_args", detail: "Unknown action: \(action). Use create|list|prune|rollback_plan|compare"), true)
+      }
     default:
       if ADEDevTools.readOnlyTools.contains(name), let r = devTools.call(name: name, args: args, workspace: workspacePath) { return (r.text, r.isError) }
       return (remediationJson(code: "unknown_tool", detail: name), true)
@@ -1247,6 +1387,43 @@ public final class DualProtocolRouter: @unchecked Sendable {
       "inputSchema": [
         "type": "object",
         "properties": [:] as [String: Any],
+      ],
+    ],
+    [
+      "name": "ade_hunk_review",
+      "description": "Parse a unified diff into validated hunks (list) or selectively apply chosen hunk indices against original lines (apply). Fails closed on invalid paths, malformed headers, out-of-range indices, or context mismatch.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": ["type": "string", "description": "list | apply"],
+          "diff": ["type": "string", "description": "Unified diff text"],
+          "lines": ["type": "array", "items": ["type": "string"], "description": "Original file lines (for apply)"],
+          "selected": ["type": "array", "items": ["type": "integer"], "description": "Zero-based hunk indices to apply"],
+        ],
+        "required": ["action", "diff"],
+      ],
+    ],
+    [
+      "name": "ade_checkpoint",
+      "description": "Manage shadow checkpoint metadata DAG with bounded count/byte pruning, verified rollback planning, and pair comparison.",
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": ["type": "string", "description": "create | list | prune | rollback_plan | compare"],
+          "id": ["type": "string"],
+          "parentId": ["type": "string"],
+          "label": ["type": "string"],
+          "filesCount": ["type": "integer"],
+          "bytesEstimate": ["type": "integer"],
+          "timestamp": ["type": "integer"],
+          "maxCount": ["type": "integer"],
+          "maxBytes": ["type": "integer"],
+          "apply": ["type": "boolean"],
+          "targetId": ["type": "string"],
+          "fromId": ["type": "string"],
+          "toId": ["type": "string"],
+        ],
+        "required": ["action"],
       ],
     ],
     ] + ADEDevTools.readOnlySchema
