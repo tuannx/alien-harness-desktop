@@ -1280,6 +1280,8 @@ public final class AgulDesktopKernel: @unchecked Sendable {
       reason: "dual_tier_decider kernel unavailable (fail-closed)",
       block: true
     )
+  }
+
   // MARK: - Scoped Rule Engine & Diagnostics Repair
 
   private static func encodeDict(_ obj: [String: Any]) -> String {

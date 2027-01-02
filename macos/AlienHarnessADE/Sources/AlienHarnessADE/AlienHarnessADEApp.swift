@@ -1919,12 +1919,11 @@ enum AlienHarnessADEntry {
       && (mcpIgResetNo.responses.first?.contains("halted") == true)
       && (mcpIgResetYes.responses.first?.contains("armed") == true)
       && (mcpEgress.responses.first?.contains("caps-none-zero-egress-verified") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":20") == true)
+      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":22") == true)
       && (mcpDeciderDeny.responses.first?.contains("dtd-ambiguous-delete") == true)
       && (mcpDeciderDeny.responses.first?.contains("\"isError\":true") == true)
       && (mcpDeciderHook.responses.first?.contains("PreToolUse") == true)
       && (mcpDeciderHook.responses.first?.contains("\\\"block\\\":false") == true)
-      && (mcpEgress.responses.first?.contains("\\\"pluginCount\\\":19") == true)
     let mcpReadText = mcpCallRead.responses.first ?? ""
     let mcpReadSessionOk = mcpReadText.contains("World reply") && mcpReadText.contains("[REDACTED]") && !mcpReadText.contains("sk-1234567890")
     let mcpGgOk = (mcpCallGG.responses.first?.contains("gg-blocked-cmd") == true)
@@ -1951,6 +1950,8 @@ enum AlienHarnessADEntry {
       && (mcpToolsText.contains("ade_interrupt_control") == true)
       && (mcpToolsText.contains("ade_egress_audit") == true)
       && (mcpToolsText.contains("ade_decider_eval") == true)
+      && (mcpToolsText.contains("ade_resolve_rules") == true)
+      && (mcpToolsText.contains("ade_diag_repair") == true)
       && mcpSafetyOk
       && mcpReadSessionOk
       && mcpGgOk
