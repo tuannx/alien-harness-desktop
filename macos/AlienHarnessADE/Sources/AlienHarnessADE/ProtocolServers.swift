@@ -277,6 +277,13 @@ public final class DualProtocolRouter: @unchecked Sendable {
       guard let sid = params["sessionId"] as? String, !sid.isEmpty else {
         return ProtocolHandleOutput(responses: [rpcError(id: reqId, code: -32602, message: "Missing sessionId")], summary: "acp:prompt:invalid")
       }
+      let igCheck = agulKernel.interruptCheck(paneId: "chat", plannerState: "executing")
+      if !igCheck.allowed {
+        return ProtocolHandleOutput(
+          responses: [rpcError(id: reqId, code: -32001, message: "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))")],
+          summary: "acp:session/prompt:halted"
+        )
+      }
       let blocks = (params["prompt"] as? [[String: Any]]) ?? []
       let promptText = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
       let maskedPrompt = ADESecretMasker.mask(promptText)
@@ -406,6 +413,17 @@ public final class DualProtocolRouter: @unchecked Sendable {
     case "alien_harness_prompt":
       let p = (args["prompt"] as? String) ?? ""
       if p.isEmpty { return ("Missing required argument: prompt", true) }
+      let igCheck = agulKernel.interruptCheck(paneId: "chat", plannerState: "executing")
+      if !igCheck.allowed {
+        return (jsonString([
+          "ok": false,
+          "blocked": true,
+          "phase": igCheck.state.phase,
+          "lastReason": igCheck.state.lastReason,
+          "blockedCount": igCheck.state.blockedCount,
+          "error": "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))",
+        ]), true)
+      }
       return (runHarnessQuickPrompt(prompt: p), false)
     case "ade_list_providers":
       let list = catalogProviders.map { p in
@@ -526,6 +544,17 @@ public final class DualProtocolRouter: @unchecked Sendable {
       guard !prompt.isEmpty else {
         return (jsonString(["ok": false, "error": "Missing required argument: prompt"]), true)
       }
+      let igCheck = agulKernel.interruptCheck(paneId: "chat", plannerState: "executing")
+      if !igCheck.allowed {
+        return (jsonString([
+          "ok": false,
+          "blocked": true,
+          "phase": igCheck.state.phase,
+          "lastReason": igCheck.state.lastReason,
+          "blockedCount": igCheck.state.blockedCount,
+          "error": "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))",
+        ]), true)
+      }
       if let bridge = liveBridge {
         let r = bridge.sendLiveChat(prompt, waitForReply, timeoutSec)
         return (jsonString([
@@ -601,6 +630,17 @@ public final class DualProtocolRouter: @unchecked Sendable {
       let ws = (args["workspace"] as? String) ?? workspacePath
       guard !cmd.isEmpty else {
         return (jsonString(["ok": false, "error": "Missing required argument: command"]), true)
+      }
+      let igCheck = agulKernel.interruptCheck(paneId: "terminal", plannerState: "executing")
+      if !igCheck.allowed {
+        return (jsonString([
+          "ok": false,
+          "blocked": true,
+          "phase": igCheck.state.phase,
+          "lastReason": igCheck.state.lastReason,
+          "blockedCount": igCheck.state.blockedCount,
+          "error": "Dispatch blocked by interrupt guard (\(igCheck.state.lastReason))",
+        ]), true)
       }
       if let g = governanceBridge {
         return (g.runTerminal(cmd, ws), false)
